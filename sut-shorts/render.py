@@ -296,22 +296,58 @@ def voice_ref():
     return None
 
 
-_CB_MODEL = None
+CB_WORKER = r"""
+import json, sys, wave, os
+import numpy as np
+import torch
+torch.set_num_threads(os.cpu_count() or 2)
+from chatterbox.mtl_tts import ChatterboxMultilingualTTS
+job = json.load(open(sys.argv[1], encoding='utf-8'))
+model = ChatterboxMultilingualTTS.from_pretrained(device='cpu')
+gap = np.zeros(int(model.sr * 0.12), dtype=np.float32)
+chunks = []
+for i, part in enumerate(job['parts']):
+    print(f'chatterbox {i + 1}/{len(job["parts"])}', flush=True)
+    wav = model.generate(part, language_id='ru', audio_prompt_path=job['ref'] if i == 0 else None,
+                         exaggeration=job['exaggeration'], cfg_weight=job['cfg'])
+    chunks += [wav.squeeze(0).numpy().astype(np.float32), gap]
+audio = np.concatenate(chunks)
+with wave.open(job['out'], 'wb') as w:
+    w.setnchannels(1); w.setsampwidth(2); w.setframerate(model.sr)
+    w.writeframes((np.clip(audio, -1, 1) * 32767).astype(np.int16).tobytes())
+"""
+
+
+def cb_python():
+    """Отдельное окружение для Chatterbox: у него свои версии numpy/torch, чтобы не конфликтовать со сборкой."""
+    venv = os.path.join(ROOT, '.cbenv')
+    py = os.path.join(venv, 'bin', 'python')
+    if not os.path.exists(py):
+        log('ставлю Chatterbox в отдельное окружение (3–5 минут)…')
+        subprocess.run([sys.executable, '-m', 'venv', venv], check=True)
+        subprocess.run([py, '-m', 'pip', 'install', '-q', '--upgrade', 'pip'], check=True)
+        subprocess.run([py, '-m', 'pip', 'install', '-q', 'torch==2.6.0', 'torchaudio==2.6.0',
+                        '--index-url', 'https://download.pytorch.org/whl/cpu'], check=True)
+        subprocess.run([py, '-m', 'pip', 'install', '-q', 'chatterbox-tts'], check=True)
+    return py
+
+
+def split_parts(text, limit=220):
+    parts, cur = [], ''
+    for snt in re.split(r'(?<=[.!?…])\s+', text.replace('\n', ' ')):
+        if cur and len(cur) + len(snt) > limit:
+            parts.append(cur)
+            cur = snt
+        else:
+            cur = (cur + ' ' + snt).strip()
+    if cur:
+        parts.append(cur)
+    return parts
 
 
 def tts_chatterbox(text, ref=None, align=True, out_name='voice_chatterbox.wav'):
     """Chatterbox Multilingual (MIT): открытая модель, работает на сервере GitHub, умеет клонировать голос."""
-    global _CB_MODEL
-    if _CB_MODEL is None:
-        log('ставлю Chatterbox (первый раз 3–5 минут)…')
-        subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', 'torch==2.6.0', 'torchaudio==2.6.0',
-                        '--index-url', 'https://download.pytorch.org/whl/cpu'], check=True)
-        subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', 'chatterbox-tts'], check=True)
-        import torch
-        torch.set_num_threads(os.cpu_count() or 2)
-        from chatterbox.mtl_tts import ChatterboxMultilingualTTS
-        _CB_MODEL = ChatterboxMultilingualTTS.from_pretrained(device='cpu')
-    model = _CB_MODEL
+    py = cb_python()
     ref = ref or voice_ref()
     ref_wav = None
     if ref:
@@ -321,31 +357,21 @@ def tts_chatterbox(text, ref=None, align=True, out_name='voice_chatterbox.wav'):
                         '-af', 'silenceremove=start_periods=1:start_threshold=-45dB,areverse,'
                                'silenceremove=start_periods=1:start_threshold=-45dB,areverse,loudnorm',
                         ref_wav], check=True)
-    # модель говорит не больше ~40 секунд за раз — озвучиваем по предложениям
-    parts, cur = [], ''
-    for snt in re.split(r'(?<=[.!?…])\s+', text.replace('\n', ' ')):
-        if cur and len(cur) + len(snt) > 220:
-            parts.append(cur)
-            cur = snt
-        else:
-            cur = (cur + ' ' + snt).strip()
-    if cur:
-        parts.append(cur)
-    chunks = []
-    gap = np.zeros(int(model.sr * 0.12), dtype=np.float32)
-    for i, part in enumerate(parts):
-        log(f'chatterbox {i + 1}/{len(parts)}')
-        wav = model.generate(part, language_id='ru', audio_prompt_path=ref_wav if i == 0 else None,
-                             exaggeration=float(env('CB_EXAGGERATION', '0.55')), cfg_weight=float(env('CB_CFG', '0.5')))
-        chunks += [wav.squeeze(0).numpy().astype(np.float32), gap]
-    audio = np.concatenate(chunks)
     out = os.path.join(WORK, out_name)
-    import wave
-    with wave.open(out, 'wb') as w:
-        w.setnchannels(1)
-        w.setsampwidth(2)
-        w.setframerate(model.sr)
-        w.writeframes((np.clip(audio, -1, 1) * 32767).astype(np.int16).tobytes())
+    job = os.path.join(WORK, 'cb_job.json')
+    with open(job, 'w', encoding='utf-8') as f:
+        # модель говорит не больше ~40 секунд за раз — озвучиваем по предложениям
+        json.dump({'parts': split_parts(text), 'ref': ref_wav, 'out': out,
+                   'exaggeration': float(env('CB_EXAGGERATION', '0.55')), 'cfg': float(env('CB_CFG', '0.5'))},
+                  f, ensure_ascii=False)
+    worker = os.path.join(WORK, 'cb_worker.py')
+    with open(worker, 'w', encoding='utf-8') as f:
+        f.write(CB_WORKER)
+    r = subprocess.run([py, worker, job], capture_output=True, text=True)
+    print(r.stdout[-3000:], r.stderr[-6000:], flush=True)
+    if r.returncode != 0 or not os.path.exists(out):
+        last = [ln for ln in r.stderr.strip().splitlines() if ln.strip()][-1:] or ['неизвестная ошибка']
+        raise RuntimeError('Chatterbox: ' + last[0][:200])
     return out, (transcribe_words(out) if align else [])
 
 
