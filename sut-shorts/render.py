@@ -8,6 +8,7 @@
 """
 import asyncio
 import json
+import math
 import os
 import random
 import re
@@ -29,6 +30,8 @@ SUB_Y = TOP_H              # центр субтитров — на границ
 FPS = 30
 VOICE = os.environ.get('VOICE') or 'ru-RU-DmitryNeural'   # или ru-RU-SvetlanaNeural
 RATE = os.environ.get('VOICE_RATE') or '+12%'
+INTRO_T, OUTRO_T, TAIL = 0.6, 0.75, 0.95   # морозный переход в начале/конце, хвост после голоса, сек
+TR = {}                                     # переходы из футажей: {'in': FootageTransition, 'out': ...}
 SCENE_MIN, SCENE_MAX = 1.5, 2.6                         # длина сцены, сек
 BOOSTY = 'https://boosty.to/bezvodi_official/donate'
 UA = 'SutBezVodyShorts/1.0 (https://github.com; contact via Telegram)'
@@ -376,14 +379,25 @@ def add_stress(text):
     return re.sub(r'\S+', lambda m: plus_to_acute(m.group(0)), auto)
 
 model = ChatterboxMultilingualTTS.from_pretrained(device='cpu')
-gap = np.zeros(int(model.sr * 0.12), dtype=np.float32)
+gap = np.zeros(int(model.sr * job.get('gap', 0.22)), dtype=np.float32)
 chunks = []
+
+
+def soften(x, sr):
+    # убираем щелчки и резкие обрывы: плавное начало 10 мс и затухание 60 мс + немного тишины в конце
+    x = x.copy()
+    a, r = int(sr * 0.01), int(sr * 0.06)
+    if len(x) > a + r:
+        x[:a] *= np.linspace(0, 1, a)
+        x[-r:] *= np.linspace(1, 0, r) ** 1.5
+    return np.concatenate([x, np.zeros(int(sr * 0.08), np.float32)])
+
 for i, part in enumerate(job['parts']):
     part = add_stress(part)
     print(f'chatterbox {i + 1}/{len(job["parts"])}:', part, flush=True)
     wav = model.generate(part, language_id='ru', audio_prompt_path=job['ref'] if i == 0 else None,
                          exaggeration=job['exaggeration'], cfg_weight=job['cfg'])
-    chunks += [wav.squeeze(0).numpy().astype(np.float32), gap]
+    chunks += [soften(wav.squeeze(0).numpy().astype(np.float32), model.sr), gap]
 audio = np.concatenate(chunks)
 with wave.open(job['out'], 'wb') as w:
     w.setnchannels(1); w.setsampwidth(2); w.setframerate(model.sr)
@@ -405,9 +419,12 @@ def cb_python():
     return py
 
 
-def split_parts(text, limit=220):
+def split_parts(text, limit=140):
     parts, cur = [], ''
     for snt in re.split(r'(?<=[.!?…])\s+', text.replace('\n', ' ')):
+        snt = snt.strip()
+        if snt and snt[-1] not in '.!?…':
+            snt += '.'                                   # фраза без точки в конце модель часто обрывает
         if cur and len(cur) + len(snt) > limit:
             parts.append(cur)
             cur = snt
@@ -434,7 +451,8 @@ def tts_chatterbox(text, ref=None, align=True, out_name='voice_chatterbox.wav'):
     job = os.path.join(WORK, 'cb_job.json')
     with open(job, 'w', encoding='utf-8') as f:
         # модель говорит не больше ~40 секунд за раз — озвучиваем по предложениям
-        json.dump({'parts': split_parts(text), 'ref': ref_wav, 'out': out,
+        json.dump({'parts': split_parts(text, int(env('CB_CHUNK', '140'))), 'ref': ref_wav, 'out': out,
+                   'gap': float(env('CB_GAP', '0.22')),
                    'exaggeration': float(env('CB_EXAGGERATION', '0.5')), 'cfg': float(env('CB_CFG', '0.5'))},
                   f, ensure_ascii=False)
     worker = os.path.join(WORK, 'cb_worker.py')
@@ -482,6 +500,8 @@ def plan_scenes(words, total):
         hosts.add(1)
     if n >= 7:
         hosts.add(n // 2)
+    if n >= 12:
+        hosts.add(int(n * 0.78))
     if n >= 5:
         hosts.add(n - 1)
     for i, s in enumerate(out):
@@ -541,8 +561,41 @@ def ai_plan(script, scenes, p):
 - tags: 12–15 тегов (русские и английские), без #.
 - scenes: ровно {len(scenes)} элементов, по одному на каждую сцену. query — 2–4 английских слова для поиска фото к этой сцене
   (конкретно: имя человека, название места, объект; если сцена абстрактная — визуальная метафора). type — person | place | object | event | abstract.
+  emotion — реакция кота-ведущего на эту фразу: wow (удивление, восторг) | shock (ужас, плохая новость) | think (вопрос, размышление)
+  | serious (серьёзно, строго) | sad_ok (грустно, но держимся / сочувствие) | hello (привет, обращение к зрителю).
 """
     return gemini(prompt)
+
+
+EMOTIONS = ['wow', 'shock', 'think', 'serious', 'sad_ok', 'hello']
+
+
+def pick_emotions(scenes, plan):
+    """Эмоция кота для каждой сцены-ведущего: из ИИ или по ключевым словам."""
+    hosts = [i for i, s in enumerate(scenes) if s['host']]
+    for k, i in enumerate(hosts):
+        s = scenes[i]
+        if i == len(scenes) - 1:
+            s['emotion'] = 'desk'                    # финал — кот за студийным столом с логотипом
+            continue
+        e = (plan[i].get('emotion') if i < len(plan) else None) or ''
+        if e not in EMOTIONS:
+            t = s['text'].lower()
+            if re.search(r'погиб|катастроф|опасн|взрыв|ужас|кризис|войн', t):
+                e = 'shock'
+            elif re.search(r'впервые|рекорд|невероят|удивит|крупнейш|прорыв', t):
+                e = 'wow'
+            elif '?' in t or re.search(r'почему|зачем|как так', t):
+                e = 'think'
+            elif re.search(r'к сожалению|грустн|увы', t):
+                e = 'sad_ok'
+            else:
+                e = ['wow', 'think', 'serious'][k % 3]
+        # не повторяем одну эмоцию подряд
+        prev = scenes[hosts[k - 1]].get('emotion') if k else None
+        if e == prev:
+            e = next(x for x in ['think', 'wow', 'serious'] if x != prev)
+        s['emotion'] = e
 
 
 def fallback_queries(p, n):
@@ -788,13 +841,13 @@ def load_watermark():
     wm = cv2.imread(p, cv2.IMREAD_UNCHANGED)
     if wm is None:
         return None
-    ww = 520
+    ww = int(env('WM_WIDTH', '400'))
     wm = cv2.resize(wm, (ww, int(wm.shape[0] * ww / wm.shape[1])), interpolation=cv2.INTER_AREA)
     if wm.shape[2] == 3:
         wm = np.dstack([wm, np.full(wm.shape[:2], 255, np.uint8)])
-    a = (wm[:, :, 3:4].astype(np.float32) / 255.0) * 0.55
+    a = (wm[:, :, 3:4].astype(np.float32) / 255.0) * float(env('WM_OPACITY', '0.92'))
     x = (W - wm.shape[1]) // 2
-    y = int(H * 0.79) - wm.shape[0] // 2
+    y = int(H * 0.80) - wm.shape[0] // 2
     return wm[:, :, :3].astype(np.float32), a, x, y
 
 
@@ -806,6 +859,384 @@ def blend_wm(frame, wm):
     roi = frame[y:y + h, x:x + w].astype(np.float32)
     frame[y:y + h, x:x + w] = (roi * (1 - a) + rgb * a).astype(np.uint8)
     return frame
+
+
+def load_cat(name):
+    p = os.path.join(ASSETS, 'cats', name + '.png')
+    img = cv2.imread(p, cv2.IMREAD_UNCHANGED)
+    return img if img is not None and img.shape[2] == 4 else None
+
+
+class CatSource:
+    """Кот-ведущий с эмоцией на фоне студии: выпрыгивает с отскоком, потом медленный наезд."""
+
+    def __init__(self, cat, studio, frames):
+        self.frames = max(frames, 1)
+        self.studio = studio
+        self.bg = make_bg(studio)
+        target_h = int(TOP_H * 0.86)
+        s = target_h / cat.shape[0]
+        big = cv2.resize(cat, (int(cat.shape[1] * s), target_h), interpolation=cv2.INTER_LANCZOS4)
+        rgb = big[:, :, :3].astype(np.float32)
+        blur = cv2.GaussianBlur(rgb, (0, 0), 1.2)
+        rgb = np.clip(rgb * 1.5 - blur * 0.5, 0, 255)                  # лёгкая резкость после увеличения
+        self.cat_rgb = rgb
+        self.cat_a = big[:, :, 3:4].astype(np.float32) / 255.0
+
+    def frame(self, k):
+        t = k / FPS
+        if t < 0.28:                                                     # отскок: 0.8 → 1.06 → 1.0
+            u = t / 0.28
+            sc = 0.8 + 0.26 * (u / 0.6) ** 0.7 if u < 0.6 else 1.06 - 0.06 * (u - 0.6) / 0.4
+        else:
+            sc = 1.0 + 0.035 * (k / self.frames)
+        fr = self.studio.copy()
+        h, w = self.cat_rgb.shape[:2]
+        nw, nh = max(int(w * sc), 2), max(int(h * sc), 2)
+        rgb = cv2.resize(self.cat_rgb, (nw, nh), interpolation=cv2.INTER_LINEAR)
+        a = cv2.resize(self.cat_a, (nw, nh), interpolation=cv2.INTER_LINEAR)[:, :, None]
+        x0 = (W - nw) // 2
+        y0 = TOP_H - nh + int(nh * 0.02)
+        xs, ys = max(x0, 0), max(y0, 0)
+        xe, ye = min(x0 + nw, W), min(y0 + nh, TOP_H)
+        cr = rgb[ys - y0:ye - y0, xs - x0:xe - x0]
+        ca = a[ys - y0:ye - y0, xs - x0:xe - x0]
+        roi = fr[ys:ye, xs:xe].astype(np.float32)
+        fr[ys:ye, xs:xe] = (roi * (1 - ca) + cr * ca).astype(np.uint8)
+        return fr
+
+
+def make_studio(host_img):
+    """Фон студии для кота с эмоцией: верх студийной картинки (глобус, неон, логотип), слегка размыт."""
+    hh = host_img.shape[0]
+    top = host_img[int(hh * 0.05):int(hh * 0.50)]
+    st = cover(top, W, TOP_H)
+    st = cv2.GaussianBlur(st, (0, 0), 5)
+    return cv2.convertScaleAbs(st, alpha=0.75, beta=0)
+
+
+# ---------------------------------------------------------------- морозный переход
+def fractal_noise(w, h, seed, octaves=5):
+    rng = np.random.default_rng(seed)
+    acc = np.zeros((h, w), np.float32)
+    amp, tot = 1.0, 0.0
+    for o in range(octaves):
+        gw, gh = max(2, int(4 * 2 ** o)), max(2, int(7 * 2 ** o))
+        g = rng.random((gh, gw)).astype(np.float32)
+        acc += cv2.resize(g, (w, h), interpolation=cv2.INTER_CUBIC) * amp
+        tot += amp
+        amp *= 0.55
+    acc /= tot
+    return (acc - acc.min()) / (acc.max() - acc.min() + 1e-6)
+
+
+class Frost:
+    """Белая изморозь: в начале кадр проступает из центра, в конце изморозь наползает с краёв."""
+
+    def __init__(self, seed=7):
+        sw, sh = W // 2, H // 2
+        n1 = fractal_noise(sw, sh, seed)
+        n2 = fractal_noise(sw, sh, seed + 1, 6)
+        yy, xx = np.mgrid[0:sh, 0:sw].astype(np.float32)
+        r = np.sqrt(((xx - sw / 2) / (sw / 2)) ** 2 + ((yy - sh * 0.42) / (sh / 2)) ** 2) / 1.42
+        self.field = cv2.resize((r * 0.68 + n1 * 0.32).astype(np.float32), (W, H), interpolation=cv2.INTER_LINEAR)
+        veins = np.clip(1 - np.abs(n2 - 0.5) * 9, 0, 1)                 # тонкие «ледяные» прожилки
+        tex = 251 - veins * 20 - n1 * 7
+        tex = cv2.resize(tex.astype(np.float32), (W, H), interpolation=cv2.INTER_LINEAR)
+        tex = np.dstack([tex * 0.985, tex * 0.99, tex])                  # чуть холодный оттенок
+        self.tex = np.clip(tex, 0, 255).astype(np.float32)
+
+    def apply(self, frame, level):
+        """level: 0 — кадр полностью виден, 1 — всё в изморози."""
+        if level <= 0.001:
+            return frame
+        thr = (1 - level) * 1.15                                         # видна область, где field < thr
+        m = np.clip((thr - self.field) / 0.05, 0, 1)[:, :, None]
+        out = frame.astype(np.float32) * m + self.tex * (1 - m)
+        return out.astype(np.uint8)
+
+
+class FootageTransition:
+    """Переход из футажа (assets/transitions/<имя>): кадры с прозрачностью + свой звук.
+    Вход — открывает кадр (от момента полного закрытия до конца), выход — закрывает (от начала до закрытия)."""
+
+    def __init__(self, name, mode):
+        root = os.path.join(ASSETS, 'transitions')
+        meta = json.load(open(os.path.join(root, 'meta.json'), encoding='utf-8'))[name]
+        cap = cv2.VideoCapture(os.path.join(root, name + '.mp4'))              # футаж на зелёном фоне
+        self.frames = []
+        while True:
+            ok, f = cap.read()
+            if not ok:
+                break
+            self.frames.append(f)
+        if not self.frames:
+            raise ValueError('пустой футаж ' + name)
+        self.fps, self.mode = meta['fps'], mode
+        n = meta['frames']
+        reveals = meta['cover_end'] < n - 3                       # после закрытия есть открытие
+        if mode == 'in':
+            self.seq = list(range(meta['cover_end'], n)) if reveals else list(range(meta['cover_start'], -1, -1))
+            self.snd_from = max(0.0, meta['cover_end'] / self.fps - 0.3) if reveals else 0.0
+        else:
+            self.seq = list(range(0, meta['cover_start'] + 1))
+            self.snd_from = 0.0
+        self.dur = len(self.seq) / self.fps
+        self.cache = {}
+        self.sound = os.path.join(root, name + '.wav')
+
+    def _frame(self, idx):
+        if idx not in self.cache:
+            f = self.frames[min(idx, len(self.frames) - 1)].astype(np.float32)
+            b, g, r = f[:, :, 0], f[:, :, 1], f[:, :, 2]
+            key = g - np.maximum(r, b)                                    # «насколько зелёный»
+            a = 1 - np.clip((key - 30) / 45, 0, 1)
+            g = np.minimum(g, (r + b) / 2 + 4)                            # убираем зелёный ореол без фиолетового оттенка
+            rgb = np.dstack([b, g, r])
+            rgb = cv2.bilateralFilter(rgb, 7, 18, 5)                      # сглаживаем «квадратики» сжатия на заливках
+            rgb = cv2.resize(rgb, (W, H), interpolation=cv2.INTER_CUBIC)
+            a = cv2.resize(a, (W, H), interpolation=cv2.INTER_LINEAR)
+            a = cv2.GaussianBlur(a, (0, 0), 2.2)                          # ровный «векторный» край:
+            a = np.clip((a - 0.5) * 3.2 + 0.5, 0, 1)                      # размыть и снова сделать резким
+            self.cache[idx] = (np.clip(rgb, 0, 255), a[:, :, None])
+        return self.cache[idx]
+
+    def apply(self, frame, t_local):
+        """t_local — секунды от начала перехода."""
+        k = int(t_local * self.fps)
+        if self.mode == 'in' and k >= len(self.seq):
+            return frame
+        k = min(max(k, 0), len(self.seq) - 1)
+        rgb, a = self._frame(self.seq[k])
+        return (frame.astype(np.float32) * (1 - a) + rgb * a).astype(np.uint8)
+
+
+def make_transitions():
+    """Переходы входа/выхода: футажи из assets/transitions или морозный (frost), если футажей нет."""
+    res = {}
+    for mode, key, default in (('in', 'TR_IN', 'feathers'), ('out', 'TR_OUT', 'clouds_cover')):
+        name = env(key, default)
+        try:
+            if name != 'frost' and os.path.exists(os.path.join(ASSETS, 'transitions', name + '.mp4')):
+                res[mode] = FootageTransition(name, mode)
+                continue
+        except Exception as e:
+            log('transition fail', name, e)
+        res[mode] = None
+    return res
+
+
+def frost_level(t, total):
+    if t < INTRO_T:
+        u = t / INTRO_T
+        return 1 - (1 - (1 - u) ** 3)                                    # быстро раскрывается, мягко затихает
+    if t > total - OUTRO_T:
+        u = (t - (total - OUTRO_T)) / OUTRO_T
+        return min(1.0, u ** 1.6 * 1.05)
+    return 0.0
+
+
+# ---------------------------------------------------------------- саунд-дизайн (звуки синтезируются, без чужих сэмплов)
+SR = 48000
+
+
+def _env(n, attack, release):
+    e = np.ones(n, np.float32)
+    a, r = max(int(attack * SR), 1), max(int(release * SR), 1)
+    e[:a] = np.linspace(0, 1, a) ** 2
+    e[-r:] *= np.linspace(1, 0, r) ** 2
+    return e
+
+
+def sfx_whoosh(dur=0.45, rising=True, seed=0):
+    n = int(dur * SR)
+    rng = np.random.default_rng(seed)
+    noise = rng.standard_normal(n).astype(np.float32)
+    f = np.linspace(300, 3800, n) if rising else np.linspace(3800, 300, n)
+    out = np.zeros(n, np.float32)
+    y1 = y2 = 0.0
+    for i in range(n):                                                    # резонансный фильтр с плавающей частотой
+        w = 2 * math.pi * f[i] / SR
+        r = 0.985
+        y = noise[i] * (1 - r) * 4 + 2 * r * math.cos(w) * y1 - r * r * y2
+        y2, y1 = y1, y
+        out[i] = y
+    out /= (np.abs(out).max() + 1e-6)
+    peak = 0.7 if rising else 0.3
+    e = np.interp(np.linspace(0, 1, n), [0, peak, 1], [0, 1, 0]).astype(np.float32) ** 1.5
+    return out * e
+
+
+def sfx_pop():
+    n = int(0.12 * SR)
+    t = np.arange(n) / SR
+    f = 900 * np.exp(-t * 28) + 220
+    ph = 2 * math.pi * np.cumsum(f) / SR
+    return (np.sin(ph) * np.exp(-t * 32)).astype(np.float32)
+
+
+def sfx_boom():
+    n = int(0.7 * SR)
+    t = np.arange(n) / SR
+    f = 95 * np.exp(-t * 4) + 38
+    ph = 2 * math.pi * np.cumsum(f) / SR
+    body = np.sin(ph) * np.exp(-t * 5.5)
+    click = np.random.default_rng(3).standard_normal(n) * np.exp(-t * 90) * 0.25
+    return (body + click).astype(np.float32) / 1.2
+
+
+def sfx_shimmer():
+    """Лёгкий «ледяной» звон для морозного перехода."""
+    n = int(0.9 * SR)
+    t = np.arange(n) / SR
+    s = np.zeros(n, np.float32)
+    for k, f in enumerate([2093, 2637, 3136, 4186]):
+        d = int(k * 0.06 * SR)
+        s[d:] += (np.sin(2 * math.pi * f * t[:n - d]) * np.exp(-t[:n - d] * 6)).astype(np.float32) * 0.25
+    return s
+
+
+def _note(name):
+    """Частота ноты, например 'A2'."""
+    names = {'C': -9, 'C#': -8, 'D': -7, 'D#': -6, 'E': -5, 'F': -4, 'F#': -3, 'G': -2, 'G#': -1, 'A': 0, 'A#': 1, 'B': 2}
+    return 440.0 * 2 ** ((names[name[:-1]] + (int(name[-1]) - 4) * 12) / 12)
+
+
+def make_bed(dur, seed=1):
+    """Фоновая подложка «новостной студии»: тёплый пэд, мягкий бас и тихий тикающий пульс.
+    Генерируется программой — без чужой музыки и проблем с авторскими правами."""
+    n = int(dur * SR)
+    t = np.arange(n, dtype=np.float32) / SR
+    bpm = 96
+    bar = 4 * 60 / bpm
+    prog = [['A2', 'E3', 'A3', 'C4', 'E4'], ['F2', 'C3', 'F3', 'A3', 'C4'],
+            ['C3', 'G3', 'C4', 'E4', 'G4'], ['G2', 'D3', 'G3', 'B3', 'D4']]
+    pad = np.zeros(n, np.float32)
+    bass = np.zeros(n, np.float32)
+    seg = int(2 * bar * SR)                                              # аккорд меняется каждые 2 такта
+    for c in range(0, n, seg):
+        chord = prog[(c // seg) % len(prog)]
+        m = min(seg + int(0.6 * SR), n - c)                               # лёгкое перекрытие для плавности
+        tt = t[:m]
+        env = np.minimum(1, tt / 0.9) * np.minimum(1, (m / SR - tt) / 0.9)
+        part = np.zeros(m, np.float32)
+        for k, nm in enumerate(chord):
+            f = _note(nm)
+            for det in (-0.25, 0.25):                                     # два чуть расстроенных голоса = «тепло»
+                ph = 2 * math.pi * (f * (1 + det / 100)) * tt
+                part += (np.sin(ph) + 0.25 * np.sin(2 * ph) + 0.1 * np.sin(3 * ph)) * (0.9 if k else 0.6)
+        lfo = 0.85 + 0.15 * np.sin(2 * math.pi * 0.18 * tt)
+        pad[c:c + m] += part * env * lfo
+        fb = _note(chord[0]) / 2
+        bass[c:c + m] += np.sin(2 * math.pi * fb * tt) * env
+    pad = pad / (np.abs(pad).max() + 1e-6)
+    # мягкий «тик» на каждую восьмую — ощущение новостного ритма
+    rng = np.random.default_rng(seed)
+    tick = np.zeros(n, np.float32)
+    step = int(60 / bpm / 2 * SR)
+    click = (rng.standard_normal(int(0.03 * SR)) * np.exp(-np.arange(int(0.03 * SR)) / SR * 160)).astype(np.float32)
+    click = np.diff(click, prepend=0)                                     # убираем низ — остаётся «щелчок»
+    for k, i in enumerate(range(0, n - len(click), step)):
+        tick[i:i + len(click)] += click * (1.0 if k % 2 == 0 else 0.55)
+    tick /= (np.abs(tick).max() + 1e-6)
+    bed = pad * 0.55 + bass / (np.abs(bass).max() + 1e-6) * 0.35 + tick * 0.12
+    fade = np.minimum(1, np.minimum(t / 0.8, (dur - t) / 1.0))
+    return (bed * fade / (np.abs(bed).max() + 1e-6)).astype(np.float32)
+
+
+def load_bg_music(dur):
+    """Своя музыка: положи файл assets/bg.mp3 (или .wav/.m4a/.ogg) — будет играть по кругу."""
+    for ext in ('mp3', 'wav', 'm4a', 'ogg'):
+        p = os.path.join(ASSETS, 'bg.' + ext)
+        if os.path.exists(p):
+            out = os.path.join(WORK, 'bg.wav')
+            subprocess.run(['ffmpeg', '-v', 'error', '-y', '-stream_loop', '-1', '-i', p, '-t', f'{dur:.2f}',
+                            '-ac', '1', '-ar', str(SR), '-af', f'afade=t=in:d=0.8,afade=t=out:st={max(dur - 1.2, 0):.2f}:d=1.2,loudnorm=I=-20',
+                            out], check=True)
+            import wave
+            with wave.open(out, 'rb') as w:
+                return np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).astype(np.float32) / 32768
+    return None
+
+
+def duck(voice, n):
+    """Огибающая голоса: фон тише, когда говорит голос, и чуть громче в паузах."""
+    v = np.zeros(n, np.float32)
+    v[:min(len(voice), n)] = np.abs(voice[:n])
+    win = int(0.05 * SR)
+    env = np.convolve(v, np.ones(win, np.float32) / win, mode='same')
+    env = np.convolve(env, np.ones(int(0.25 * SR), np.float32) / int(0.25 * SR), mode='same')   # плавно
+    talk = np.clip(env / (env.max() * 0.25 + 1e-6), 0, 1)
+    return 1 - 0.55 * talk
+
+
+def build_audio(voice_path, total, scenes):
+    """Голос с обработкой + звуки: переходы, склейки, появление кота."""
+    vwav = os.path.join(WORK, 'voice_fx.wav')
+    subprocess.run(['ffmpeg', '-v', 'error', '-y', '-i', voice_path, '-af', voice_fx(), '-ac', '1', '-ar', str(SR),
+                    vwav], check=True)
+    import wave
+    with wave.open(vwav, 'rb') as w:
+        voice = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).astype(np.float32) / 32768
+    n = int((total + 0.2) * SR)
+    mix = np.zeros(n, np.float32)
+    mix[:min(len(voice), n)] += voice[:n]
+    # фон под голосом: своя музыка (assets/bg.mp3) или сгенерированная подложка; BG=none — без фона
+    bg_mode = env('BG', 'auto')
+    if bg_mode != 'none':
+        bed = load_bg_music(n / SR) if bg_mode in ('auto', 'file') else None
+        if bed is None and bg_mode != 'file':
+            bed = make_bed(n / SR)
+        if bed is not None:
+            bed = np.pad(bed, (0, max(0, n - len(bed))))[:n]
+            mix += bed * duck(voice, n) * float(env('BG_LEVEL', '0.14'))
+    lvl = float(env('SFX_LEVEL', '1.0'))
+    if lvl <= 0:
+        return vwav
+
+    def add(sound, at, gain):
+        i = int(max(at, 0) * SR)
+        j = min(i + len(sound), n)
+        if j > i:
+            mix[i:j] += sound[:j - i] * gain * lvl
+
+    def load_wav(path, start=0.0):
+        try:
+            with wave.open(path, 'rb') as w:
+                x = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).astype(np.float32) / 32768
+            return x[int(start * SR):]
+        except Exception:
+            return None
+
+    tin, tout = TR.get('in'), TR.get('out')
+    snd = load_wav(tin.sound, tin.snd_from) if tin else None
+    if snd is not None:
+        add(snd, 0.0, float(env('TR_VOLUME', '0.6')))                    # родной звук перехода
+    else:
+        add(sfx_whoosh(0.55, True, 1), 0.0, 0.35)                        # вход: «вжух»
+        add(sfx_shimmer(), 0.0, 0.10)
+    add(sfx_boom(), 0.05, 0.22)
+    for k, s in enumerate(scenes[1:], 1):                                 # тихий «вжух» на каждой склейке
+        if s.get('emotion'):
+            add(sfx_pop(), s['start'], 0.22)
+        else:
+            add(sfx_whoosh(0.28, True, 10 + k), s['start'] - 0.2, 0.09)
+    snd = load_wav(tout.sound) if tout else None
+    if snd is not None:
+        add(snd, total - tout.dur, float(env('TR_VOLUME', '0.6')))
+    else:
+        add(sfx_whoosh(0.8, False, 5), total - OUTRO_T - 0.05, 0.30)      # выход
+        add(sfx_shimmer(), total - OUTRO_T + 0.1, 0.10)
+    peak = np.abs(mix).max()
+    if peak > 0.98:
+        mix *= 0.98 / peak
+    out = os.path.join(WORK, 'mix.wav')
+    with wave.open(out, 'wb') as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(SR)
+        w.writeframes((mix * 32767).astype(np.int16).tobytes())
+    return out
 
 
 # ---------------------------------------------------------------- субтитры
@@ -849,15 +1280,17 @@ def render(scenes, words, audio, total, out_path):
     host_img = cv2.imread(os.path.join(ASSETS, 'host.jpg'))
     hh = host_img.shape[0]
     host_crop = host_img[int(hh * 0.15):int(hh * 0.80)]       # кот + стол + логотип
+    studio = make_studio(host_img)
     wm = load_watermark()
+    frost = Frost()
     ass = os.path.join(WORK, 'subs.ass')
     make_ass(words, ass, total)
+    mix = build_audio(audio, total, scenes)
 
     vf = f"subtitles={ass}:fontsdir={FONTS}"
-    af = voice_fx()
     cmd = ['ffmpeg', '-v', 'error', '-y', '-f', 'rawvideo', '-pix_fmt', 'bgr24', '-s', f'{W}x{H}', '-r', str(FPS),
-           '-i', '-', '-i', audio, '-vf', vf, '-af', af, '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20',
-           '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '160k', '-t', f'{total:.3f}', '-movflags', '+faststart', out_path]
+           '-i', '-', '-i', mix, '-vf', vf, '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20',
+           '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '192k', '-t', f'{total:.3f}', '-movflags', '+faststart', out_path]
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
     frame_no = 0
     zoom_flip = True
@@ -867,7 +1300,11 @@ def render(scenes, words, audio, total, out_path):
         v = s.get('visual')
         src = None
         try:
-            if s['host'] or not v:
+            emo = s.get('emotion')
+            cat = load_cat(emo) if emo and emo != 'desk' else None
+            if cat is not None:
+                src = CatSource(cat, studio, n)
+            elif s['host'] or not v:
                 src = StillSource(host_crop, n, zoom_in=True)
             elif v['kind'] == 'video':
                 src = VideoSource(v['path'], n)
@@ -881,6 +1318,17 @@ def render(scenes, words, audio, total, out_path):
         for k in range(n):
             fr = base.copy()
             fr[:TOP_H] = src.frame(k)
+            t = (frame_no + k) / FPS
+            tin, tout = TR.get('in'), TR.get('out')
+            if tin:
+                fr = tin.apply(fr, t)
+            elif t < INTRO_T:
+                fr = frost.apply(fr, frost_level(t, total))
+            if tout:
+                if t >= total - tout.dur:
+                    fr = tout.apply(fr, t - (total - tout.dur))
+            elif t > total - OUTRO_T:
+                fr = frost.apply(fr, frost_level(t, total))
             proc.stdin.write(fr.tobytes())
         frame_no += n
     proc.stdin.close()
@@ -986,7 +1434,9 @@ def main():
         audio, words = own_voice()
     else:
         audio, words = tts(script)
-    total = audio_duration(audio) + 0.35
+    TR.update(make_transitions())
+    out_dur = TR['out'].dur if TR.get('out') else OUTRO_T
+    total = audio_duration(audio) + max(TAIL, out_dur * 0.85)
     log(f'голос: {total:.1f} c, слов: {len(words)}')
     if total > 179:
         tg_text('⚠️ Ролик длиннее 3 минут — Shorts столько не примет. Сократи сценарий.')
@@ -996,6 +1446,7 @@ def main():
     ai = ai_plan(no_plus(script), scenes, p)
     plan = (ai or {}).get('scenes') or fallback_queries(p, len(scenes))
     find_visuals(scenes, plan, p)
+    pick_emotions(scenes, plan)
 
     out_path = os.path.join(OUT, 'short.mp4')
     render(scenes, words, audio, total, out_path)
