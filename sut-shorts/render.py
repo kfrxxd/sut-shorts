@@ -33,7 +33,7 @@ RATE = os.environ.get('VOICE_RATE') or '+12%'
 INTRO_T, OUTRO_T, TAIL = 0.6, 0.75, 0.95   # морозный переход в начале/конце, хвост после голоса, сек
 TR = {}                                     # переходы из футажей: {'in': FootageTransition, 'out': ...}
 MUSIC_MOOD = {}                             # настроение музыки, выбирает ИИ: calm | tense | upbeat | mystery
-SCENE_MIN, SCENE_MAX = 1.5, 2.6                         # длина сцены, сек
+SCENE_MIN, SCENE_MAX = 1.1, 2.0                         # длина сцены, сек
 BOOSTY = 'https://boosty.to/bezvodi_official/donate'
 UA = 'SutBezVodyShorts/1.0 (https://github.com; contact via Telegram)'
 
@@ -527,14 +527,10 @@ def plan_scenes(words, total):
     # ведущий: 2-я сцена, середина и финал (как в референсе — между кадрами новости)
     n = len(out)
     hosts = set()
-    if n >= 3:
-        hosts.add(1)
-    if n >= 7:
-        hosts.add(n // 2)
-    if n >= 12:
-        hosts.add(int(n * 0.78))
+    if n >= 10:
+        hosts.add(n // 2)                       # один «кадр-реакция» кота на весь экран в середине
     if n >= 5:
-        hosts.add(n - 1)
+        hosts.add(n - 1)                        # финал — кот за студийным столом
     for i, s in enumerate(out):
         s['host'] = i in hosts
     return out
@@ -574,33 +570,103 @@ def gemini(prompt):
     return None
 
 
+def gemini_sources(topic):
+    """Ищет через Gemini + Google 1–3 авторитетных источника по теме (для скрина источника в ролике)."""
+    key = env('GEMINI_KEY')
+    if not key:
+        return []
+    base = 'https://generativelanguage.googleapis.com/v1beta'
+    for name in ['models/gemini-2.5-flash', 'models/gemini-2.0-flash']:
+        try:
+            r = http_json(f'{base}/{name}:generateContent?key={key}', {
+                'contents': [{'parts': [{'text': 'Найди 1–2 авторитетных источника (научная статья, крупное СМИ, '
+                                                 'энциклопедия) по теме и кратко перескажи: ' + topic}]}],
+                'tools': [{'google_search': {}}],
+            }, timeout=90)
+            chunks = ((r.get('candidates') or [{}])[0].get('groundingMetadata') or {}).get('groundingChunks') or []
+            urls = []
+            for c in chunks:
+                u = (c.get('web') or {}).get('uri')
+                if not u:
+                    continue
+                try:                                    # ссылки приходят через переадресацию — раскрываем
+                    req = urllib.request.Request(u, headers={'User-Agent': 'Mozilla/5.0'}, method='HEAD')
+                    u = urllib.request.urlopen(req, timeout=15).geturl()
+                except Exception:
+                    pass
+                if not re.search(r'youtube\.|youtu\.be|tiktok\.|vertexaisearch', u):
+                    urls.append(u)
+            if urls:
+                return urls[:3]
+        except Exception as e:
+            log('gemini sources fail', name, e)
+    return []
+
+
 def ai_plan(script, scenes, p):
     scene_list = '\n'.join(f'{i + 1}. {s["text"]}' for i, s in enumerate(scenes))
-    prompt = f"""Ты редактор YouTube-канала «Суть без Воды» (короткие новости без воды, мировые события, наука, технологии, игры).
-Новость: {p.get('title', '')}
-Сценарий Shorts:
+    is_idea = str(p.get('link', '')).startswith('idea:')
+    prompt = f"""Ты монтажёр-редактор YouTube Shorts канала «Суть без Воды» ({'объяснения тем' if is_idea else 'короткие новости'}: мир, наука, технологии, игры).
+{'Тема' if is_idea else 'Новость'}: {p.get('title', '')}
+Сценарий:
 {script}
 
-Сцены ролика (по порядку):
+Сцены ролика (по порядку, каждая ~1–2 сек):
 {scene_list}
 
+Твоя задача — как у топовых Shorts: каждый кадр ТОЧНО иллюстрирует свою фразу, а не тему в целом.
 Верни JSON строго такого вида:
-{{"title": "...", "description": "...", "tags": ["..."], "mood": "...", "scenes": [{{"query": "...", "type": "...", "emotion": "..."}}]}}
+{{"title": "...", "description": "...", "tags": ["..."], "mood": "...",
+  "scenes": [{{"visual": "...", "query": "...", "type": "...", "callout": "", "react": "", "emotion": "", "highlight": []}}]}}
 Правила:
 - title: цепляющее название на русском, до 70 символов, без лжи и капса, в конце " #shorts".
-- description: 2–3 предложения на русском — суть новости и почему это важно. Без ссылок и хэштегов.
+- description: 2–3 предложения на русском — суть и почему это важно. Без ссылок и хэштегов.
 - tags: 12–15 тегов (русские и английские), без #.
-- mood: настроение фоновой музыки — calm (спокойная, познавательная) | tense (тревожная, плохие новости)
-  | upbeat (бодрая, хорошие новости, технологии, игры) | mystery (загадка, наука, космос).
-- scenes: ровно {len(scenes)} элементов, по одному на каждую сцену. query — 2–4 английских слова для поиска фото к этой сцене
-  (конкретно: имя человека, название места, объект; если сцена абстрактная — визуальная метафора). type — person | place | object | event | abstract.
-  emotion — реакция кота-ведущего на эту фразу: wow (удивление, восторг) | shock (ужас, плохая новость) | think (вопрос, размышление)
-  | serious (серьёзно, строго) | sad_ok (грустно, но держимся / сочувствие) | hello (привет, обращение к зрителю).
+- mood: calm | tense | upbeat | mystery — настроение фоновой музыки.
+- scenes: ровно {len(scenes)} элементов, по одному на сцену.
+  visual — что показать:
+    video  — живое видео по смыслу фразы (по умолчанию, лучше всего держит внимание);
+    person — фото конкретного человека, которого называют в этой фразе;
+    place  — фото конкретного места/объекта (город, вулкан, завод, планета);
+    number — фраза держится на цифре/факте: покажем крупную цифру поверх видео;
+    source — фраза ссылается на источник («учёные выяснили», «сообщает ТАСС», «исследование в Nature»): покажем скрин источника.
+      source — максимум в одной сцене.
+  query — 2–4 АНГЛИЙСКИХ слова для поиска видео/фото именно к этой фразе (конкретно и визуально:
+    «person grimacing bitter coffee», «Mars volcano Alba Mons», «factory explosion smoke»; для person — имя и фамилия).
+  type — person | place | object | event | abstract.
+  callout — 1–3 слова или число крупно на экране, ТОЛЬКО в 2–4 самых сильных моментах ролика
+    (цифры, даты, «−120°», «в 3 раза», ключевое слово). В остальных сценах пустая строка.
+  react — реакция кота в углу кадра в 2–3 сценах (удивительный факт, поворот, плохая новость), иначе пусто:
+    wow (удивление) | shock (ужас) | think (вопрос, «хм») | serious (строго) | sad_ok (грустно) | hello (обращение к зрителю).
+  emotion — то же самое значение, но для сцены целиком (используем, если сцена — кадр с котом).
+  highlight — 1–2 главных слова из ТЕКСТА этой сцены (точно как написаны), которые выделим жёлтым в субтитрах; можно пустой список.
 """
     return gemini(prompt)
 
 
 EMOTIONS = ['wow', 'shock', 'think', 'serious', 'sad_ok', 'hello']
+
+
+def pick_overlays(scenes, plan):
+    """Из плана ИИ: цифры поверх кадра, реакции кота в углу, жёлтые слова в субтитрах."""
+    reacts = 0
+    for i, s in enumerate(scenes):
+        pl = plan[i] if i < len(plan) else {}
+        c = str(pl.get('callout') or '').strip()
+        s['callout'] = c[:22] if c and not s['host'] else ''
+        r = str(pl.get('react') or '').strip()
+        if r in EMOTIONS and not s['host'] and i > 0 and reacts < 3:
+            s['react'] = r
+            reacts += 1
+        s['highlight'] = [str(w).lower().strip(' .,!?«»"') for w in (pl.get('highlight') or []) if str(w).strip()][:2]
+    # без ИИ: цифры из текста как callout (не чаще чем через сцену)
+    if not any(s.get('callout') for s in scenes):
+        last = -3
+        for i, s in enumerate(scenes):
+            m = re.search(r'\d[\d\s.,]*\s*(%|°|раз[а]?|лет|млн|млрд|тыс\.?)?', s['text'])
+            if m and i - last >= 2 and not s['host']:
+                s['callout'] = m.group(0).strip()[:22]
+                last = i
 
 
 def pick_emotions(scenes, plan):
@@ -611,7 +677,7 @@ def pick_emotions(scenes, plan):
         if i == len(scenes) - 1:
             s['emotion'] = 'desk'                    # финал — кот за студийным столом с логотипом
             continue
-        e = (plan[i].get('emotion') if i < len(plan) else None) or ''
+        e = (plan[i].get('emotion') or plan[i].get('react') if i < len(plan) else None) or ''
         if e not in EMOTIONS:
             t = s['text'].lower()
             if re.search(r'погиб|катастроф|опасн|взрыв|ужас|кризис|войн', t):
@@ -752,41 +818,284 @@ def stock_videos(q, k=5):
     return pexels_videos(q, k) + pixabay_videos(q, k)
 
 
+SPACE_RE = re.compile(r'\b(mars|moon|lunar|space|nasa|planet|galaxy|nebula|rocket|astronaut|orbit|telescope|asteroid|'
+                      r'comet|solar|jupiter|saturn|venus|mercury|iss|spacecraft|satellite|cosmos|universe|black hole)\b', re.I)
+
+
+def nasa_media(query, k=3):
+    """NASA: видео и фото (в основном общественное достояние)."""
+    res = []
+    try:
+        r = http_json('https://images-api.nasa.gov/search?media_type=video&q=' + urllib.parse.quote(query[:90]))
+        for it in (r.get('collection') or {}).get('items', [])[:k]:
+            try:
+                files = http_json(it['href'])
+                mp4 = [f for f in files if str(f).lower().endswith('.mp4')]
+                pick = next((f for t in ('~mobile', '~small', '~medium', '~preview') for f in mp4 if t in f), None)
+                if pick:
+                    res.append({'kind': 'video', 'url': pick.replace('http://', 'https://'), 'src': 'NASA'})
+            except Exception:
+                pass
+        r = http_json('https://images-api.nasa.gov/search?media_type=image&q=' + urllib.parse.quote(query[:90]))
+        for it in (r.get('collection') or {}).get('items', [])[:k]:
+            href = ((it.get('links') or [{}])[0]).get('href', '')
+            if href:
+                res.append({'kind': 'image', 'url': href.replace('~thumb', '~medium').replace('http://', 'https://'), 'src': 'NASA'})
+    except Exception as e:
+        log('nasa fail', e)
+    return res
+
+
+def wikimedia_videos(query, k=2):
+    """Wikimedia Commons: видео со свободной лицензией (берём облегчённую версию 480p)."""
+    url = ('https://commons.wikimedia.org/w/api.php?action=query&format=json&generator=search&gsrnamespace=6'
+           f'&gsrlimit={k}&gsrsearch={urllib.parse.quote(query + " filetype:video")}&prop=imageinfo&iiprop=url|size|mime')
+    try:
+        pages = (http_json(url).get('query') or {}).get('pages') or {}
+    except Exception as e:
+        log('wiki video fail', e)
+        return []
+    res = []
+    for pg in pages.values():
+        ii = (pg.get('imageinfo') or [{}])[0]
+        u = ii.get('url', '')
+        if u and str(ii.get('mime', '')).startswith(('video/', 'application/ogg')):
+            name = u.split('/')[-1]
+            trans = u.replace('/wikipedia/commons/', '/wikipedia/commons/transcoded/') + '/' + name + '.480p.vp9.webm'
+            res.append({'kind': 'video', 'url': trans, 'src': 'Wikimedia Commons'})
+    return res
+
+
+def post_videos(link):
+    """Видео из самого новостного поста (Telegram) или из статьи (og:video). Включается переменной REAL_FOOTAGE."""
+    urls = []
+    try:
+        if 't.me/' in link:
+            html = http(link + ('&' if '?' in link else '?') + 'embed=1&mode=tme', timeout=30).decode('utf-8', 'ignore')
+            urls += re.findall(r'<video[^>]+src="([^"]+)"', html)
+        else:
+            html = http(link, headers={'User-Agent': 'Mozilla/5.0'}, timeout=30)[:400000].decode('utf-8', 'ignore')
+            urls += re.findall(r'<meta[^>]+property=["\']og:video(?::secure_url|:url)?["\'][^>]+content=["\']([^"\']+\.mp4[^"\']*)', html)
+    except Exception as e:
+        log('post video fail', e)
+    out = []
+    for k, u in enumerate(urls[:2]):
+        pth = download(u.replace('&amp;', '&'), os.path.join(WORK, f'post_video{k}.mp4'))
+        if pth:
+            out.append(pth)
+    log('видео из поста:', len(out))
+    return out
+
+
+CLIP_UPDATE = {}
+
+
+def bot_clips():
+    """Твои клипы: видео, присланные боту за последние CLIP_HOURS часов (по умолчанию 6)."""
+    if not env('TG_TOKEN'):
+        return []
+    hours = float(env('CLIP_HOURS', '6'))
+    try:
+        upd = tg('getUpdates', {'limit': 100}) or {}
+    except Exception:
+        return []
+    chat = str(env('TG_CHAT_ID'))
+    out = []
+    for u in (upd.get('result') or []):
+        m = u.get('message') or {}
+        if str((m.get('chat') or {}).get('id')) != chat or time.time() - m.get('date', 0) > hours * 3600:
+            continue
+        doc = m.get('document') or {}
+        v = m.get('video') or m.get('video_note') or m.get('animation') or \
+            (doc if str(doc.get('mime_type', '')).startswith('video') else None)
+        if not v:
+            continue
+        CLIP_UPDATE['last'] = max(CLIP_UPDATE.get('last', 0), u['update_id'])
+        try:
+            info = tg('getFile', {'file_id': v['file_id']})
+            path = info['result']['file_path']
+            pth = download(f"https://api.telegram.org/file/bot{env('TG_TOKEN')}/{path}",
+                           os.path.join(WORK, f"clip_{len(out)}.mp4"))
+            if pth:
+                out.append(pth)
+        except Exception as e:
+            log('clip fail (больше 20 МБ?)', e)
+    log('твоих клипов:', len(out))
+    return out
+
+
+def norm_video(src, dst, start=0.0, dur=8.0):
+    """Приводим любое видео к лёгкому mp4 (без звука, высота до 1280) — быстрее монтаж, нет проблем с форматами."""
+    try:
+        subprocess.run(['ffmpeg', '-v', 'error', '-y', '-ss', f'{start:.2f}', '-t', f'{dur:.2f}', '-i', src, '-an',
+                        '-vf', "scale='if(gt(ih,1280),-2,iw)':'if(gt(ih,1280),1280,ih)'", '-c:v', 'libx264',
+                        '-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p', dst], check=True, timeout=180)
+        return dst if os.path.getsize(dst) > 2000 else None
+    except Exception as e:
+        log('norm video fail', e)
+        return None
+
+
+def make_segments(clips, seg=2.4, max_total=10):
+    """Режем живые клипы на короткие куски по ~2.4 c, чтобы расставить их по всему ролику."""
+    out = []
+    for c, path in enumerate(clips):
+        d = audio_duration(path) or 0
+        t = 0.15
+        while t + 1.0 < d and len(out) < max_total:
+            p = norm_video(path, os.path.join(WORK, f'seg_{c}_{int(t * 10)}.mp4'), t, seg + 0.3)
+            if p:
+                out.append(p)
+            t += seg + 0.6
+    return out
+
+
+def take_screenshot(url, out):
+    """Скриншот страницы (как на телефоне) через браузер Chromium."""
+    try:
+        try:
+            import playwright  # noqa
+        except ImportError:
+            log('ставлю браузер для скриншотов…')
+            subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', 'playwright'], check=True, timeout=300)
+            subprocess.run([sys.executable, '-m', 'playwright', 'install', '--with-deps', 'chromium'],
+                           check=True, timeout=600, capture_output=True)
+        from playwright.sync_api import sync_playwright
+        with sync_playwright() as pw:
+            b = pw.chromium.launch()
+            pg = b.new_page(viewport={'width': 430, 'height': 780}, device_scale_factor=2.5, locale='ru-RU',
+                            user_agent='Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 '
+                                       '(KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1')
+            pg.goto(url, timeout=35000, wait_until='domcontentloaded')
+            pg.wait_for_timeout(2500)
+            for txt in ['Принять', 'Согласен', 'Accept all', 'Accept', 'I agree', 'Agree', 'Allow all', 'Got it',
+                        'Понятно', 'OK', 'Хорошо', 'Продолжить']:
+                try:
+                    pg.get_by_role('button', name=re.compile(txt, re.I)).first.click(timeout=700)
+                    pg.wait_for_timeout(400)
+                    break
+                except Exception:
+                    pass
+            pg.screenshot(path=out)
+            b.close()
+        return os.path.exists(out)
+    except Exception as e:
+        log('screenshot fail', url[:80], e)
+        return False
+
+
+def screenshot_card(url, i):
+    """Скрин источника «карточкой»: закруглённые углы, тень, размытый фон из него же."""
+    png = os.path.join(WORK, f'shot{i}.png')
+    if not take_screenshot(url, png):
+        return None
+    img = cv2.imread(png)
+    if img is None:
+        return None
+    bg = cv2.GaussianBlur(cover(img, W, TOP_H), (0, 0), 28)
+    bg = cv2.convertScaleAbs(bg, alpha=0.42)
+    cw = int(W * 0.84)
+    ch = int(img.shape[0] * cw / img.shape[1])
+    card = cv2.resize(img, (cw, ch), interpolation=cv2.INTER_AREA)[:int(TOP_H * 0.92)]
+    ch = card.shape[0]
+    x, y = (W - cw) // 2, int(TOP_H * 0.05)
+    mask = np.zeros((ch, cw), np.uint8)
+    r = 34
+    cv2.rectangle(mask, (r, 0), (cw - r, ch), 255, -1)
+    cv2.rectangle(mask, (0, r), (cw, ch - r), 255, -1)
+    for cx, cy in ((r, r), (cw - r, r), (r, ch - r), (cw - r, ch - r)):
+        cv2.circle(mask, (cx, cy), r, 255, -1, cv2.LINE_AA)
+    shadow = np.zeros((TOP_H, W), np.float32)
+    shadow[y + 14:y + 14 + ch, x:x + cw] = mask[:max(0, min(ch, TOP_H - y - 14))].astype(np.float32) / 255 \
+        if y + 14 + ch <= TOP_H else 0
+    shadow = cv2.GaussianBlur(shadow, (0, 0), 18)[:, :, None]
+    out = (bg.astype(np.float32) * (1 - shadow * 0.7)).astype(np.uint8)
+    a = (mask.astype(np.float32) / 255)[:, :, None]
+    roi = out[y:y + ch, x:x + cw].astype(np.float32)
+    out[y:y + ch, x:x + cw] = (roi * (1 - a) + card.astype(np.float32) * a).astype(np.uint8)
+    path = os.path.join(WORK, f'shotcard{i}.jpg')
+    cv2.imwrite(path, out, [cv2.IMWRITE_JPEG_QUALITY, 92])
+    return path
+
+
+def domain(u):
+    return re.sub(r'^www\.', '', urllib.parse.urlparse(u).netloc) or 'источник'
+
+
 def find_visuals(scenes, plan, p):
+    """Подбор кадра под КАЖДУЮ фразу: живые кадры → скрин источника → NASA/Википедия → сток-видео → фото."""
     used, cache = set(), {}
     article = p.get('image') or ''
+    link = str(p.get('link', ''))
+    progress('visuals', 46, 'Ищу живые кадры…')
+    clips = bot_clips()
+    if env('REAL_FOOTAGE').lower() in ('1', 'on', 'true', 'yes', 'да') and link.startswith('http'):
+        clips = post_videos(link) + clips
+    segs = make_segments(clips)
+    src_urls = []
+    if link.startswith('http') and 'news.google' not in link:
+        src_urls = [link]
+    elif link.startswith('idea:'):
+        src_urls = gemini_sources(p.get('title', ''))
+    shot_done = False
+    progress('visuals', 48, 'Подбираю кадры под каждую фразу…')
     for i, s in enumerate(scenes):
         if s['host']:
             continue
-        q = plan[i]['query'] if i < len(plan) else 'news'
-        typ = plan[i].get('type', 'event') if i < len(plan) else 'event'
-        if q not in cache:
-            if typ in ('person', 'place'):
-                cands = wikimedia(q) + stock_photos(q) + stock_videos(q)
-            elif typ == 'abstract':
-                cands = stock_videos(q) + stock_photos(q) + wikimedia(q)
-            else:
-                cands = stock_videos(q, 3) + wikimedia(q, 4) + stock_photos(q)
-            cache[q] = cands
-        pick = next((c for c in cache[q] if c['url'] not in used), None)
-        if pick is None and article and (i == 0 or article not in used):
-            pick = {'kind': 'image', 'url': article, 'src': 'статья'}
-        if pick:
-            used.add(pick['url'])
+        pl = plan[i] if i < len(plan) else {}
+        q = str(pl.get('query') or 'news')
+        vis = str(pl.get('visual') or 'video')
+        typ = str(pl.get('type') or 'event')
+        pick = None
+        if segs and vis in ('video', 'number', 'place') and (i == 0 or i % 2 == 0):
+            pick = {'kind': 'video', 'path': segs.pop(0), 'src': 'живые кадры', 'ready': True}
+        elif vis == 'source' and src_urls and not shot_done:
+            path = screenshot_card(src_urls[0], i)
+            if path:
+                pick = {'kind': 'image', 'path': path, 'src': domain(src_urls[0]), 'ready': True, 'card': True}
+                shot_done = True
+        if pick is None:
+            key = (q, vis)
+            if key not in cache:
+                space = nasa_media(q) if SPACE_RE.search(q) else []
+                if vis == 'person' or typ == 'person':
+                    cands = wikimedia(q) + stock_photos(q) + stock_videos(q, 3)
+                elif vis == 'place' or typ == 'place':
+                    cands = space + wikimedia(q, 4) + stock_videos(q, 4) + wikimedia_videos(q) + stock_photos(q)
+                else:
+                    vids = [c for c in space if c['kind'] == 'video']
+                    cands = vids + stock_videos(q, 6) + wikimedia_videos(q) + space + stock_photos(q) + wikimedia(q, 3)
+                cache[key] = cands
+            pick = next((c for c in cache[key] if c['url'] not in used), None)
+            if pick is None and article and article not in used:
+                pick = {'kind': 'image', 'url': article, 'src': 'статья'}
+            if pick:
+                used.add(pick['url'])
         s['visual'] = pick
         s['query'] = q
-    # первая сцена — лучше фото из самой новости (узнаваемо), если оно есть
-    if article and not scenes[0]['host']:
+    # первая сцена: живые кадры > фото из самой новости > подобранное
+    if article and not scenes[0]['host'] and not (scenes[0].get('visual') or {}).get('ready'):
         scenes[0]['visual'] = {'kind': 'image', 'url': article, 'src': 'статья'}
+    # источник ещё не показан — ставим скрин во 2–3 сцену
+    if src_urls and not shot_done and len(scenes) > 3:
+        j = next((k for k in (2, 3, 1) if not scenes[k]['host'] and not (scenes[k].get('visual') or {}).get('ready')), None)
+        if j is not None:
+            path = screenshot_card(src_urls[0], j)
+            if path:
+                scenes[j]['visual'] = {'kind': 'image', 'path': path, 'src': domain(src_urls[0]), 'ready': True, 'card': True}
     # скачиваем
+    progress('visuals', 52, 'Скачиваю кадры…')
     for i, s in enumerate(scenes):
         v = s.get('visual')
-        if not v:
+        if not v or v.get('ready'):
             continue
-        ext = '.mp4' if v['kind'] == 'video' else '.img'
-        path = download(v['url'], os.path.join(WORK, f'scene{i}{ext}'))
-        if path and v['kind'] == 'image' and cv2.imread(path) is None:
-            path = None
+        if v['kind'] == 'video':
+            raw = download(v['url'], os.path.join(WORK, f'scene{i}_raw'))
+            path = norm_video(raw, os.path.join(WORK, f'scene{i}.mp4')) if raw else None
+        else:
+            path = download(v['url'], os.path.join(WORK, f'scene{i}.img'))
+            if path and cv2.imread(path) is None:
+                path = None
         if not path:
             s['visual'] = None
         else:
@@ -878,7 +1187,7 @@ def load_watermark():
     wm = cv2.resize(wm, (ww, int(wm.shape[0] * ww / wm.shape[1])), interpolation=cv2.INTER_AREA)
     if wm.shape[2] == 3:
         wm = np.dstack([wm, np.full(wm.shape[:2], 255, np.uint8)])
-    a = (wm[:, :, 3:4].astype(np.float32) / 255.0) * float(env('WM_OPACITY', '0.92'))
+    a = (wm[:, :, 3:4].astype(np.float32) / 255.0) * float(env('WM_OPACITY', '0.45'))
     x = (W - wm.shape[1]) // 2
     y = int(H * 0.80) - wm.shape[0] // 2
     return wm[:, :, :3].astype(np.float32), a, x, y
@@ -1270,8 +1579,10 @@ def build_audio(voice_path, total, scenes):
         add(sfx_shimmer(), 0.0, 0.10)
     add(sfx_boom(), 0.05, 0.22)
     for k, s in enumerate(scenes[1:], 1):                                 # тихий «вжух» на каждой склейке
-        if s.get('emotion'):
+        if s.get('emotion') or s.get('react'):
             add(sfx_pop(), s['start'], 0.22)
+        if s.get('callout'):
+            add(sfx_pop(), s['start'] + 0.12, 0.30)
         else:
             add(sfx_whoosh(0.28, True, 10 + k), s['start'] - 0.2, 0.09)
     snd = load_wav(tout.sound) if tout else None
@@ -1301,7 +1612,7 @@ def ass_time(t):
     return f'{h}:{m:02d}:{s:05.2f}'
 
 
-def make_ass(words, path, total):
+def make_ass(words, path, total, scenes=None):
     head = f"""[Script Info]
 ScriptType: v4.00+
 PlayResX: {W}
@@ -1311,21 +1622,127 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Word,Montserrat ExtraBold,100,&H00FFFFFF,&H00FFFFFF,&H00000000,&H64000000,0,0,0,0,100,100,0,0,1,8,3,5,40,40,0,1
+Style: Word,Montserrat ExtraBold,116,&H00FFFFFF,&H00FFFFFF,&H00000000,&H64000000,0,0,0,0,100,100,0,0,1,8,3,5,40,40,0,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
+    hl = []                                                   # (начало, конец, {слова}) по сценам
+    for sc in scenes or []:
+        if sc.get('highlight'):
+            hl.append((sc['start'] - 0.05, sc['end'] + 0.05, set(sc['highlight'])))
     lines = []
     for i, (s, e, w) in enumerate(words):
         nxt = words[i + 1][0] if i + 1 < len(words) else min(e + 0.6, total)
         end = max(nxt, s + 0.12)
         txt = w.replace('{', '').replace('}', '')
         color = r'\c&HFFE24F&' if re.search(r'\d', txt) else ''       # числа — фирменным голубым
+        key = txt.lower().strip(' .,!?«»"—:;')
+        if key and any(a <= s <= b and any(key == h or (len(h) > 4 and key.startswith(h[:-1])) for h in ws)
+                       for a, b, ws in hl):
+            color = r'\c&H0000E6FF&'                                    # главные слова — жёлтым
         lines.append(f'Dialogue: 0,{ass_time(s)},{ass_time(end)},Word,,0,0,0,,'
                      f'{{\\pos({W // 2},{SUB_Y})\\fscx118\\fscy118\\t(0,90,\\fscx100\\fscy100){color}}}{txt}')
     with open(path, 'w', encoding='utf-8') as f:
         f.write(head + '\n'.join(lines) + '\n')
+
+
+# ---------------------------------------------------------------- наложения
+def _ease_back(t):
+    """0→1 с небольшим перелётом (эффект «выпрыгивания»)."""
+    t = min(max(t, 0.0), 1.0)
+    c = 1.70158
+    return 1 + (c + 1) * (t - 1) ** 3 + c * (t - 1) ** 2
+
+
+def overlay_rgba(dst, rgba, x, y, alpha=1.0):
+    """Кладём RGBA-картинку на кадр (с обрезкой по краям)."""
+    h, w = rgba.shape[:2]
+    H0, W0 = dst.shape[:2]
+    x0, y0, x1, y1 = max(x, 0), max(y, 0), min(x + w, W0), min(y + h, H0)
+    if x1 <= x0 or y1 <= y0:
+        return
+    src = rgba[y0 - y:y1 - y, x0 - x:x1 - x]
+    a = cv2.multiply(src[:, :, 3], np.array([alpha]), dtype=cv2.CV_8U) if alpha < 1 else src[:, :, 3]
+    a3 = cv2.merge([a, a, a])
+    roi = dst[y0:y1, x0:x1]
+    fg = cv2.multiply(src[:, :, :3], a3, scale=1 / 255)
+    bg = cv2.multiply(roi, 255 - a3, scale=1 / 255)
+    dst[y0:y1, x0:x1] = cv2.add(fg, bg)
+
+
+def callout_image(text):
+    """Крупная плашка с цифрой/фактом: жёлтый текст, чёрная обводка, тёмная полупрозрачная подложка."""
+    from PIL import Image, ImageDraw, ImageFont
+    font_path = os.path.join(FONTS, 'Montserrat-ExtraBold.ttf')
+    text = text.upper()
+    size = 150 if len(text) <= 6 else 118 if len(text) <= 11 else 92
+    font = ImageFont.truetype(font_path, size)
+    pad_x, pad_y = 44, 26
+    tmp = ImageDraw.Draw(Image.new('RGBA', (10, 10)))
+    l, t, r, b = tmp.textbbox((0, 0), text, font=font, stroke_width=8)
+    tw, th = r - l, b - t
+    tw = min(tw, W - 120)
+    img = Image.new('RGBA', (tw + pad_x * 2, th + pad_y * 2), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    d.rounded_rectangle([0, 0, img.width - 1, img.height - 1], radius=36, fill=(10, 14, 24, 185))
+    d.text((pad_x - l, pad_y - t), text, font=font, fill=(255, 230, 0, 255), stroke_width=8, stroke_fill=(0, 0, 0, 255))
+    arr = np.array(img)                                   # RGBA → BGRA для OpenCV
+    return np.ascontiguousarray(arr[:, :, [2, 1, 0, 3]])
+
+
+class CalloutOverlay:
+    """Цифра/факт выпрыгивает в центре верхней картинки и держится до конца сцены."""
+    DELAY = 0.12
+
+    def __init__(self, text):
+        self.img = callout_image(text)
+
+    def apply(self, frame, t_local, dur):
+        t = t_local - self.DELAY
+        if t < 0:
+            return
+        k = _ease_back(t / 0.28)
+        fade = 1.0 if dur - t_local > 0.12 else max(0.0, (dur - t_local) / 0.12)
+        s = max(0.05, 0.4 + 0.6 * k)
+        h, w = self.img.shape[:2]
+        im = cv2.resize(self.img, (max(int(w * s), 2), max(int(h * s), 2)), interpolation=cv2.INTER_LINEAR)
+        x = (W - im.shape[1]) // 2
+        y = int(TOP_H * 0.70) - im.shape[0] // 2
+        overlay_rgba(frame, im, x, y, min(1.0, t / 0.08) * fade)
+
+
+class ReactionOverlay:
+    """Кот с эмоцией выглядывает снизу-слева верхней картинки на ~1.3 с."""
+    LIFE = 1.35
+
+    def __init__(self, cat):
+        th = int(TOP_H * 0.40)
+        self.img = cv2.resize(cat, (int(cat.shape[1] * th / cat.shape[0]), th), interpolation=cv2.INTER_AREA)
+
+    def apply(self, frame, t_local):
+        if t_local > self.LIFE:
+            return
+        h, w = self.img.shape[:2]
+        if t_local < 0.3:
+            off = 1 - _ease_back(t_local / 0.3)              # выпрыгивает снизу
+        elif t_local > self.LIFE - 0.25:
+            off = ((t_local - (self.LIFE - 0.25)) / 0.25) ** 2  # уходит вниз
+        else:
+            off = 0.0
+        y = TOP_H - 70 - h + int(off * (h + 70) * 1.05)
+        top = frame[:TOP_H]
+        overlay_rgba(top, self.img, 24, y)
+
+
+def punch_in(img, t_local):
+    """Лёгкий «удар» камеры на каждой склейке: 1.07 → 1.0 за 0.18 с."""
+    if t_local >= 0.18:
+        return img
+    k = t_local / 0.18
+    s = 1.07 - 0.07 * (1 - (1 - k) ** 2)
+    M = cv2.getRotationMatrix2D((W / 2, TOP_H / 2), 0, s)
+    return cv2.warpAffine(img, M, (W, TOP_H), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
 
 
 # ---------------------------------------------------------------- сборка
@@ -1337,7 +1754,7 @@ def render(scenes, words, audio, total, out_path):
     wm = load_watermark()
     frost = Frost()
     ass = os.path.join(WORK, 'subs.ass')
-    make_ass(words, ass, total)
+    make_ass(words, ass, total, scenes)
     mix = build_audio(audio, total, scenes)
 
     vf = f"subtitles={ass}:fontsdir={FONTS}"
@@ -1367,11 +1784,30 @@ def render(scenes, words, audio, total, out_path):
             log('scene source fail', i, e)
             src = StillSource(host_crop, n)
         zoom_flip = not zoom_flip
+        call = react = None
+        try:
+            if s.get('callout'):
+                call = CalloutOverlay(s['callout'])
+            if s.get('react'):
+                rc = load_cat(s['react'])
+                react = ReactionOverlay(rc) if rc is not None else None
+        except Exception as e:
+            log('overlay fail', i, e)
+        t0 = frame_no / FPS
+        sdur = n / FPS
         base = blend_wm(src.bg.copy(), wm)
         progress('render', 55 + 38 * i / max(len(scenes), 1), f'Монтаж: сцена {i + 1} из {len(scenes)}')
         for k in range(n):
             fr = base.copy()
-            fr[:TOP_H] = src.frame(k)
+            top = src.frame(k)
+            tl = k / FPS
+            if i > 0:
+                top = punch_in(top, tl)
+            fr[:TOP_H] = top
+            if react:
+                react.apply(fr, tl)
+            if call:
+                call.apply(fr, tl, sdur)
             t = (frame_no + k) / FPS
             tin, tout = TR.get('in'), TR.get('out')
             if tin:
@@ -1506,6 +1942,7 @@ def main():
     plan = (ai or {}).get('scenes') or fallback_queries(p, len(scenes))
     find_visuals(scenes, plan, p)
     pick_emotions(scenes, plan)
+    pick_overlays(scenes, plan)
     m = str((ai or {}).get('mood', '')).lower()
     MUSIC_MOOD['mood'] = m if m in MOOD else None
 
@@ -1529,6 +1966,8 @@ def main():
         tg_text(f"<b>Название</b> (нажми, чтобы скопировать):\n<code>{esc(meta['title'])}</code>")
         tg_text(f"<b>Описание:</b>\n<code>{esc(meta['description'])}</code>")
         tg_text(f"<b>Теги:</b>\n<code>{esc(', '.join(meta['tags']))}</code>")
+        if CLIP_UPDATE.get('last'):                      # твои клипы использованы — больше не берём их
+            tg('getUpdates', {'offset': CLIP_UPDATE['last'] + 1, 'limit': 1})
     progress('done', 100, 'Готово — видео в Telegram',
              {'title': meta['title'], 'description': meta['description'], 'tags': ', '.join(meta['tags'])})
 
