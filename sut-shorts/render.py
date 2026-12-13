@@ -27,8 +27,8 @@ W, H = 1080, 1920          # размер кадра
 TOP_H = 1100               # высота верхней картинки, ниже — размытый фон
 SUB_Y = TOP_H              # центр субтитров — на границе картинки и фона
 FPS = 30
-VOICE = os.environ.get('VOICE', 'ru-RU-DmitryNeural')   # или ru-RU-SvetlanaNeural
-RATE = os.environ.get('VOICE_RATE', '+12%')
+VOICE = os.environ.get('VOICE') or 'ru-RU-DmitryNeural'   # или ru-RU-SvetlanaNeural
+RATE = os.environ.get('VOICE_RATE') or '+12%'
 SCENE_MIN, SCENE_MAX = 1.5, 2.6                         # длина сцены, сек
 BOOSTY = 'https://boosty.to/bezvodi_official/donate'
 UA = 'SutBezVodyShorts/1.0 (https://github.com; contact via Telegram)'
@@ -119,12 +119,12 @@ def clean_script(text):
 
 
 # ---------------------------------------------------------------- голос
-async def _edge(text, mp3):
+async def _edge(text, mp3, voice=None):
     import edge_tts
     try:
-        comm = edge_tts.Communicate(text, VOICE, rate=RATE, boundary='WordBoundary')
+        comm = edge_tts.Communicate(text, voice or VOICE, rate=RATE, boundary='WordBoundary')
     except TypeError:
-        comm = edge_tts.Communicate(text, VOICE, rate=RATE)
+        comm = edge_tts.Communicate(text, voice or VOICE, rate=RATE)
     words, sentences = [], []
     with open(mp3, 'wb') as f:
         async for ch in comm.stream():
@@ -153,42 +153,11 @@ def spread_words(sentences):
     return out
 
 
-def tts(text):
-    mp3 = os.path.join(WORK, 'voice.mp3')
-    for attempt in range(3):
-        try:
-            words, sentences = asyncio.run(_edge(text, mp3))
-            if not words and sentences:
-                words = spread_words(sentences)
-            if words:
-                return mp3, words
-        except Exception as e:
-            log('tts attempt', attempt, e)
-            time.sleep(3)
-    raise RuntimeError('Озвучка не получилась (сервис голоса не ответил)')
-
-
-def own_voice():
-    """Берёт последнее голосовое, присланное боту за последние 24 часа, и расставляет слова по времени."""
-    upd = tg('getUpdates', {'limit': 100}) or {}
-    chat = str(env('TG_CHAT_ID'))
-    voice = None
-    for u in (upd.get('result') or []):
-        m = u.get('message') or {}
-        if str((m.get('chat') or {}).get('id')) != chat:
-            continue
-        v = m.get('voice') or m.get('audio') or (m.get('document') if str((m.get('document') or {}).get('mime_type', '')).startswith('audio') else None)
-        if v:
-            voice = v
-    if not voice:
-        raise RuntimeError('Не нашёл голосовое. Сначала отправь боту голосовое с текстом, потом нажми «Моим голосом».')
-    info = tg('getFile', {'file_id': voice['file_id']})
-    path = info['result']['file_path']
-    raw = os.path.join(WORK, 'own_raw')
-    download(f"https://api.telegram.org/file/bot{env('TG_TOKEN')}/{path}", raw)
-    wav = os.path.join(WORK, 'voice.wav')
-    subprocess.run(['ffmpeg', '-v', 'error', '-y', '-i', raw, '-ac', '1', '-ar', '16000', wav], check=True)
-    log('распознаю голос…')
+def transcribe_words(audio_path):
+    """Расставляет слова по времени через распознавание речи (faster-whisper)."""
+    wav = os.path.join(WORK, 'asr.wav')
+    subprocess.run(['ffmpeg', '-v', 'error', '-y', '-i', audio_path, '-ac', '1', '-ar', '16000', wav], check=True)
+    log('распознаю слова для субтитров…')
     subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', 'faster-whisper'], check=True)
     from faster_whisper import WhisperModel
     model = WhisperModel(env('WHISPER_MODEL', 'small'), device='cpu', compute_type='int8')
@@ -199,8 +168,185 @@ def own_voice():
             if w.word.strip():
                 words.append([w.start, w.end, w.word.strip()])
     if not words:
-        raise RuntimeError('Не удалось распознать слова в голосовом')
-    return wav, words
+        raise RuntimeError('Не удалось распознать слова в озвучке')
+    return words
+
+
+def tts_edge(text):
+    mp3 = os.path.join(WORK, 'voice.mp3')
+    last = None
+    for attempt in range(3):
+        try:
+            words, sentences = asyncio.run(_edge(text, mp3))
+            if not words and sentences:
+                words = spread_words(sentences)
+            if words and os.path.getsize(mp3) > 1000:
+                return mp3, words
+            last = 'пустой ответ'
+        except Exception as e:
+            last = e
+            log('edge attempt', attempt, repr(e))
+            time.sleep(4)
+    raise RuntimeError(f'Microsoft: {last}')
+
+
+def tts_gemini(text, voice=None, align=True):
+    key = env('GEMINI_KEY')
+    if not key:
+        raise RuntimeError('Gemini: нет ключа')
+    base = 'https://generativelanguage.googleapis.com/v1beta'
+    try:
+        models = http_json(f'{base}/models?key={key}&pageSize=200').get('models', [])
+        names = [m['name'] for m in models if 'tts' in m['name']
+                 and 'generateContent' in (m.get('supportedGenerationMethods') or [])]
+        names.sort(key=lambda n: ('pro' in n, n), reverse=False)   # сначала flash (дешевле лимиты)
+    except Exception:
+        names = []
+    names = names or ['models/gemini-2.5-flash-preview-tts']
+    prompt = ('Прочитай как диктор новостей: уверенно, живо, в среднем темпе, без пауз между фразами. Текст: ' + text)
+    last = None
+    for name in names[:3]:
+        try:
+            r = http_json(f'{base}/{name}:generateContent?key={key}', {
+                'contents': [{'parts': [{'text': prompt}]}],
+                'generationConfig': {'responseModalities': ['AUDIO'], 'speechConfig': {
+                    'voiceConfig': {'prebuiltVoiceConfig': {'voiceName': voice or env('GEMINI_VOICE', 'Charon')}}}},
+            }, timeout=180)
+            part = r['candidates'][0]['content']['parts'][0]['inlineData']
+            import base64
+            pcm = base64.b64decode(part['data'])
+            raw = os.path.join(WORK, 'gemini.pcm')
+            with open(raw, 'wb') as f:
+                f.write(pcm)
+            rate = re.search(r'rate=(\d+)', part.get('mimeType', '')) 
+            wav = os.path.join(WORK, f'voice_gemini_{voice or "main"}.wav')
+            subprocess.run(['ffmpeg', '-v', 'error', '-y', '-f', 's16le', '-ar', rate.group(1) if rate else '24000',
+                            '-ac', '1', '-i', raw, wav], check=True)
+            log('gemini tts ok:', name)
+            return wav, (transcribe_words(wav) if align else [])
+        except Exception as e:
+            last = e
+            log('gemini tts fail', name, repr(e)[:300])
+    raise RuntimeError(f'Gemini: {last}')
+
+
+def tts_google(text):
+    subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', 'gTTS'], check=True)
+    from gtts import gTTS
+    mp3 = os.path.join(WORK, 'voice_google.mp3')
+    gTTS(text, lang='ru').save(mp3)
+    fast = os.path.join(WORK, 'voice_google_fast.mp3')
+    subprocess.run(['ffmpeg', '-v', 'error', '-y', '-i', mp3, '-af', 'atempo=1.15', fast], check=True)
+    return fast, transcribe_words(fast)
+
+
+def tts(text):
+    errors = []
+    order = [tts_edge, tts_gemini, tts_google]
+    if env('TTS_FIRST') == 'gemini':
+        order = [tts_gemini, tts_edge, tts_google]
+    elif env('TTS_FIRST') == 'chatterbox':
+        order = [tts_chatterbox, tts_gemini, tts_edge, tts_google]
+    for fn in order:
+        try:
+            audio, words = fn(text)
+            log('голос:', fn.__name__)
+            return audio, words
+        except Exception as e:
+            errors.append(str(e)[:160])
+            log('tts fail', fn.__name__, repr(e)[:300])
+    raise RuntimeError('Озвучка не получилась: ' + ' | '.join(errors))
+
+
+def latest_voice_file(required=True):
+    """Последнее голосовое/аудио, присланное боту за последние 24 часа."""
+    upd = tg('getUpdates', {'limit': 100}) or {}
+    chat = str(env('TG_CHAT_ID'))
+    voice = None
+    for u in (upd.get('result') or []):
+        m = u.get('message') or {}
+        if str((m.get('chat') or {}).get('id')) != chat:
+            continue
+        doc = m.get('document') or {}
+        v = m.get('voice') or m.get('audio') or (doc if str(doc.get('mime_type', '')).startswith('audio') else None)
+        if v:
+            voice = v
+    if not voice:
+        if required:
+            raise RuntimeError('Не нашёл голосовое. Сначала отправь боту голосовое, потом запускай.')
+        return None
+    info = tg('getFile', {'file_id': voice['file_id']})
+    path = info['result']['file_path']
+    raw = os.path.join(WORK, 'tg_voice_raw')
+    download(f"https://api.telegram.org/file/bot{env('TG_TOKEN')}/{path}", raw)
+    return raw
+
+
+def own_voice():
+    raw = latest_voice_file()
+    return raw, transcribe_words(raw)
+
+
+def voice_ref():
+    """Образец голоса для клонирования: assets/voice_ref.* в репозитории."""
+    for ext in ('wav', 'mp3', 'ogg', 'm4a', 'oga'):
+        p = os.path.join(ASSETS, 'voice_ref.' + ext)
+        if os.path.exists(p):
+            return p
+    return None
+
+
+_CB_MODEL = None
+
+
+def tts_chatterbox(text, ref=None, align=True, out_name='voice_chatterbox.wav'):
+    """Chatterbox Multilingual (MIT): открытая модель, работает на сервере GitHub, умеет клонировать голос."""
+    global _CB_MODEL
+    if _CB_MODEL is None:
+        log('ставлю Chatterbox (первый раз 3–5 минут)…')
+        subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', 'torch==2.6.0', 'torchaudio==2.6.0',
+                        '--index-url', 'https://download.pytorch.org/whl/cpu'], check=True)
+        subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', 'chatterbox-tts'], check=True)
+        import torch
+        torch.set_num_threads(os.cpu_count() or 2)
+        from chatterbox.mtl_tts import ChatterboxMultilingualTTS
+        _CB_MODEL = ChatterboxMultilingualTTS.from_pretrained(device='cpu')
+    model = _CB_MODEL
+    ref = ref or voice_ref()
+    ref_wav = None
+    if ref:
+        ref_wav = os.path.join(WORK, 'ref24k.wav')
+        # образец: моно, без тишины по краям, не длиннее 20 секунд
+        subprocess.run(['ffmpeg', '-v', 'error', '-y', '-i', ref, '-ac', '1', '-ar', '24000', '-t', '20',
+                        '-af', 'silenceremove=start_periods=1:start_threshold=-45dB,areverse,'
+                               'silenceremove=start_periods=1:start_threshold=-45dB,areverse,loudnorm',
+                        ref_wav], check=True)
+    # модель говорит не больше ~40 секунд за раз — озвучиваем по предложениям
+    parts, cur = [], ''
+    for snt in re.split(r'(?<=[.!?…])\s+', text.replace('\n', ' ')):
+        if cur and len(cur) + len(snt) > 220:
+            parts.append(cur)
+            cur = snt
+        else:
+            cur = (cur + ' ' + snt).strip()
+    if cur:
+        parts.append(cur)
+    chunks = []
+    gap = np.zeros(int(model.sr * 0.12), dtype=np.float32)
+    for i, part in enumerate(parts):
+        log(f'chatterbox {i + 1}/{len(parts)}')
+        wav = model.generate(part, language_id='ru', audio_prompt_path=ref_wav if i == 0 else None,
+                             exaggeration=float(env('CB_EXAGGERATION', '0.55')), cfg_weight=float(env('CB_CFG', '0.5')))
+        chunks += [wav.squeeze(0).numpy().astype(np.float32), gap]
+    audio = np.concatenate(chunks)
+    out = os.path.join(WORK, out_name)
+    import wave
+    with wave.open(out, 'wb') as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(model.sr)
+        w.writeframes((np.clip(audio, -1, 1) * 32767).astype(np.int16).tobytes())
+    return out, (transcribe_words(out) if align else [])
 
 
 def audio_duration(path):
@@ -663,6 +809,47 @@ def build_meta(ai, p, scenes):
 
 
 # ---------------------------------------------------------------- main
+SAMPLE = ('Учёные впервые нашли гигантскую лягушку в Перу. Её длина — тридцать два сантиметра, это рекорд. '
+          'А теперь интереснее: в джунглях, где её нашли, люди не были десятки лет. Вот и вся суть. Без воды.')
+
+
+def voice_test(text):
+    """Озвучивает один текст разными голосами и присылает в Telegram для сравнения."""
+    text = clean_script(text) if len(clean_script(text)) > 20 else SAMPLE
+    tg_text('🎧 Пробы голосов. Выбери понравившийся и напиши мне его название.')
+    only_cb = env('ONLY_CB') == '1'
+    for v in ([] if only_cb else ['ru-RU-DmitryNeural', 'ru-RU-SvetlanaNeural']):
+        try:
+            mp3 = os.path.join(WORK, f'{v}.mp3')
+            asyncio.run(_edge(text, mp3, v))
+            tg('sendAudio', {'chat_id': env('TG_CHAT_ID'), 'title': v, 'caption': f'Microsoft: {v}'}, {'audio': mp3})
+        except Exception as e:
+            tg_text(f'Microsoft {v}: не ответил ({esc(str(e)[:120])})')
+    gem = {'Charon': 'спокойный, «информационный»', 'Orus': 'твёрдый', 'Fenrir': 'энергичный',
+           'Iapetus': 'чёткий', 'Algieba': 'мягкий', 'Kore': 'женский, уверенный', 'Erinome': 'женский, чёткий'}
+    for v, d in ({} if only_cb else gem).items():
+        try:
+            wav, _ = tts_gemini(text, voice=v, align=False)
+            mp3 = wav.replace('.wav', '.mp3')
+            subprocess.run(['ffmpeg', '-v', 'error', '-y', '-i', wav, '-b:a', '128k', mp3], check=True)
+            tg('sendAudio', {'chat_id': env('TG_CHAT_ID'), 'title': f'Gemini {v}', 'caption': f'Gemini: {v} — {d}'}, {'audio': mp3})
+        except Exception as e:
+            tg_text(f'Gemini {v}: не получилось ({esc(str(e)[:120])})')
+        time.sleep(22)    # бесплатный лимит Gemini — несколько запросов в минуту
+    # Chatterbox: клон голоса из последнего голосового, присланного боту
+    try:
+        ref = latest_voice_file(required=False) or voice_ref()
+        tg_text('⏳ Chatterbox: ставлю модель и озвучиваю ' + ('твоим голосом (из последнего голосового)…' if ref else 'стандартным голосом…'))
+        wav, _ = tts_chatterbox(text, ref=ref, align=False)
+        mp3 = wav.replace('.wav', '.mp3')
+        subprocess.run(['ffmpeg', '-v', 'error', '-y', '-i', wav, '-b:a', '128k', mp3], check=True)
+        tg('sendAudio', {'chat_id': env('TG_CHAT_ID'), 'title': 'Chatterbox',
+                         'caption': 'Chatterbox: ' + ('клон голоса из твоего голосового' if ref else 'стандартный голос')}, {'audio': mp3})
+    except Exception as e:
+        traceback.print_exc()
+        tg_text(f'Chatterbox: не получилось ({esc(str(e)[:200])})')
+
+
 def load_payload():
     raw = env('PAYLOAD')
     p = {}
@@ -681,6 +868,13 @@ def main():
     os.makedirs(WORK, exist_ok=True)
     os.makedirs(OUT, exist_ok=True)
     p = load_payload()
+    if env('INPUT_MODE') == 'voices':
+        voice_test(p.get('script', ''))
+        return
+    if env('INPUT_MODE') == 'chatterbox':          # только проба Chatterbox, без остальных голосов
+        os.environ['ONLY_CB'] = '1'
+        voice_test(p.get('script', ''))
+        return
     script = clean_script(p.get('script', ''))
     if len(script) < 20:
         raise RuntimeError('Сценарий пустой или слишком короткий')
