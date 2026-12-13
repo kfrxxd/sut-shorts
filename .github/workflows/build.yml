@@ -50,6 +50,9 @@ jobs:
           GEMINI_VOICE: ${{ vars.GEMINI_VOICE }}
           TTS_FIRST: ${{ vars.TTS_FIRST }}
           VOICE_FX: ${{ vars.VOICE_FX }}
+          REAL_FOOTAGE: ${{ vars.REAL_FOOTAGE }}
+          CLIP_HOURS: ${{ vars.CLIP_HOURS }}
+          WM_OPACITY: ${{ vars.WM_OPACITY }}
           CB_EXAGGERATION: ${{ vars.CB_EXAGGERATION }}
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
