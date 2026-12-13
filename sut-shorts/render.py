@@ -358,6 +358,69 @@ def pexels_videos(query, k=5):
     return res
 
 
+def pixabay_photos(query, k=6):
+    key = env('PIXABAY_KEY')
+    if not key:
+        return []
+    try:
+        r = http_json(f'https://pixabay.com/api/?key={key}&image_type=photo&safesearch=true&per_page={max(k, 3)}'
+                      f'&q={urllib.parse.quote(query[:95])}')
+    except Exception as e:
+        log('pixabay fail', e)
+        return []
+    return [{'kind': 'image', 'url': h.get('largeImageURL') or h.get('webformatURL'), 'src': 'Pixabay'}
+            for h in r.get('hits', []) if h.get('largeImageURL') or h.get('webformatURL')]
+
+
+def pixabay_videos(query, k=5):
+    key = env('PIXABAY_KEY')
+    if not key:
+        return []
+    try:
+        r = http_json(f'https://pixabay.com/api/videos/?key={key}&safesearch=true&per_page={max(k, 3)}'
+                      f'&q={urllib.parse.quote(query[:95])}')
+    except Exception as e:
+        log('pixabay video fail', e)
+        return []
+    res = []
+    for h in r.get('hits', []):
+        vids = h.get('videos') or {}
+        for size in ('medium', 'large', 'small'):
+            v = vids.get(size) or {}
+            if v.get('url') and (v.get('height') or 0) >= 540:
+                res.append({'kind': 'video', 'url': v['url'], 'src': 'Pixabay'})
+                break
+    return res
+
+
+def openverse_photos(query, k=6):
+    """Openverse: фото под свободными лицензиями, ключ не нужен. Только те, что можно использовать коммерчески."""
+    url = ('https://api.openverse.org/v1/images/?license_type=commercial,modification&mature=false'
+           f'&page_size={k}&q={urllib.parse.quote(query[:95])}')
+    try:
+        r = http_json(url)
+    except Exception as e:
+        log('openverse fail', e)
+        return []
+    res = []
+    for h in r.get('results', []):
+        if (h.get('width') or 0) < 700 or not h.get('url'):
+            continue
+        lic = (str(h.get('license', '')).upper() + ' ' + str(h.get('license_version', ''))).strip()
+        who = h.get('creator') or 'автор неизвестен'
+        res.append({'kind': 'image', 'url': h['url'], 'src': 'Openverse',
+                    'credit': f"{who}, CC {lic}" if lic else who})
+    return res
+
+
+def stock_photos(q, k=6):
+    return pexels_photos(q, k) + pixabay_photos(q, k) + openverse_photos(q, k)
+
+
+def stock_videos(q, k=5):
+    return pexels_videos(q, k) + pixabay_videos(q, k)
+
+
 def find_visuals(scenes, plan, p):
     used, cache = set(), {}
     article = p.get('image') or ''
@@ -368,11 +431,11 @@ def find_visuals(scenes, plan, p):
         typ = plan[i].get('type', 'event') if i < len(plan) else 'event'
         if q not in cache:
             if typ in ('person', 'place'):
-                cands = wikimedia(q) + pexels_photos(q) + pexels_videos(q)
+                cands = wikimedia(q) + stock_photos(q) + stock_videos(q)
             elif typ == 'abstract':
-                cands = pexels_videos(q) + pexels_photos(q) + wikimedia(q)
+                cands = stock_videos(q) + stock_photos(q) + wikimedia(q)
             else:
-                cands = pexels_videos(q, 3) + wikimedia(q, 4) + pexels_photos(q)
+                cands = stock_videos(q, 3) + wikimedia(q, 4) + stock_photos(q)
             cache[q] = cands
         pick = next((c for c in cache[q] if c['url'] not in used), None)
         if pick is None and article and (i == 0 or article not in used):
@@ -590,9 +653,11 @@ def build_meta(ai, p, scenes):
     tags = [re.sub(r'^#', '', str(t)).strip() for t in tags if str(t).strip()][:15]
     hashtags = ' '.join('#' + re.sub(r'\s+', '', t) for t in tags[:4])
     credits = sorted({s['visual']['src'] for s in scenes if s.get('visual')})
+    authors = sorted({s['visual']['credit'] for s in scenes if s.get('visual') and s['visual'].get('credit')})
     desc = (f"{desc_core}\n\n"
             f"Источник: {p.get('link', '')}\n"
             + (f"Изображения: {', '.join(credits)}\n" if credits else '')
+            + (f"Фото: {'; '.join(authors)}\n" if authors else '')
             + f"\nПоддержать канал: {BOOSTY}\n\n{hashtags}")
     return {'title': title[:100], 'description': desc[:4900], 'tags': tags}
 
