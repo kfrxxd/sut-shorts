@@ -127,7 +127,7 @@ JOB = {}
 
 def progress(stage, pct, msg='', meta=None):
     """Сообщает приложению Newsroom, на каком этапе сборка (если её запустили из приложения)."""
-    if not JOB.get('url') or not JOB.get('id'):
+    if not str(JOB.get('url', '')).startswith('https://') or not JOB.get('id'):
         return
     body = {'type': 'progress', 'job': JOB['id'], 'token': JOB.get('token'), 'stage': stage, 'pct': int(pct), 'msg': msg}
     if meta:
