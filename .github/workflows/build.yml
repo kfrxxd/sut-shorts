@@ -11,6 +11,11 @@ on:
       title:
         description: 'Заголовок новости'
         required: false
+      mode:
+        description: 'Что сделать'
+        type: choice
+        options: [video, voices, chatterbox]
+        default: video
 
 concurrency:
   group: shorts
@@ -19,7 +24,7 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@v4
 
@@ -40,6 +45,10 @@ jobs:
           PAYLOAD: ${{ toJson(github.event.client_payload) }}
           INPUT_SCRIPT: ${{ github.event.inputs.script }}
           INPUT_TITLE: ${{ github.event.inputs.title }}
+          INPUT_MODE: ${{ github.event.inputs.mode }}
+          VOICE: ${{ vars.VOICE }}
+          GEMINI_VOICE: ${{ vars.GEMINI_VOICE }}
+          TTS_FIRST: ${{ vars.TTS_FIRST }}
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
           PEXELS_KEY: ${{ secrets.PEXELS_KEY }}
