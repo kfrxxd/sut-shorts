@@ -131,6 +131,10 @@ def esc(s):
 
 
 # ---------------------------------------------------------------- текст
+def no_plus(t):
+    return re.sub(r'\+(?=[аеёиоуыэюяАЕЁИОУЫЭЮЯ])', '', t)
+
+
 def clean_script(text):
     t = re.sub(r'\[[^\]]*\]', ' ', str(text))          # [пометки] не озвучиваем
     t = re.sub(r'[*_#>`~]+', ' ', t)                   # markdown
@@ -271,7 +275,7 @@ def tts(text):
         order = [tts_chatterbox, tts_gemini, tts_edge, tts_google]
     for fn in order:
         try:
-            audio, words = fn(text)
+            audio, words = fn(text if fn is tts_chatterbox else no_plus(text))
             log('голос:', fn.__name__)
             return audio, words
         except Exception as e:
@@ -319,17 +323,64 @@ def voice_ref():
 
 
 CB_WORKER = r"""
-import json, sys, wave, os
+import json, sys, wave, os, re
 import numpy as np
 import torch
 torch.set_num_threads(os.cpu_count() or 2)
 from chatterbox.mtl_tts import ChatterboxMultilingualTTS
 job = json.load(open(sys.argv[1], encoding='utf-8'))
+
+# --- ударения: модель обучена на тексте с ударениями (знак U+0301 после ударной гласной)
+VOW = 'аеёиоуыэюяАЕЁИОУЫЭЮЯ'
+ACUTE = chr(0x301)
+
+
+def plus_to_acute(word):
+    n_vow = sum(ch in VOW for ch in word)
+    out, i = '', 0
+    while i < len(word):
+        ch = word[i]
+        if ch == '+' and i + 1 < len(word) and word[i + 1] in VOW:
+            v = word[i + 1]
+            out += v if (n_vow <= 1 or v in 'ёЁ') else v + ACUTE   # односложные и «ё» — без знака
+            i += 2
+            continue
+        if ch != '+':
+            out += ch
+        i += 1
+    return out
+
+
+try:
+    from silero_stress import load_accentor
+    ACC = load_accentor()
+except Exception as e:
+    print('stress: не загрузился', e, flush=True)
+    ACC = None
+
+
+def add_stress(text):
+    words = text.split()
+    manual = {i: w for i, w in enumerate(words) if '+' in w}        # ручные ударения: топл+ива
+    auto = text.replace('+', '')
+    if ACC is not None:
+        try:
+            auto = ACC(auto)
+        except Exception as e:
+            print('stress fail', e, flush=True)
+    aw = auto.split()
+    if len(aw) == len(words):
+        for i, w in manual.items():
+            aw[i] = w
+        auto = ' '.join(aw)
+    return re.sub(r'\S+', lambda m: plus_to_acute(m.group(0)), auto)
+
 model = ChatterboxMultilingualTTS.from_pretrained(device='cpu')
 gap = np.zeros(int(model.sr * 0.12), dtype=np.float32)
 chunks = []
 for i, part in enumerate(job['parts']):
-    print(f'chatterbox {i + 1}/{len(job["parts"])}', flush=True)
+    part = add_stress(part)
+    print(f'chatterbox {i + 1}/{len(job["parts"])}:', part, flush=True)
     wav = model.generate(part, language_id='ru', audio_prompt_path=job['ref'] if i == 0 else None,
                          exaggeration=job['exaggeration'], cfg_weight=job['cfg'])
     chunks += [wav.squeeze(0).numpy().astype(np.float32), gap]
@@ -350,7 +401,7 @@ def cb_python():
         subprocess.run([py, '-m', 'pip', 'install', '-q', '--upgrade', 'pip'], check=True)
         subprocess.run([py, '-m', 'pip', 'install', '-q', 'torch==2.6.0', 'torchaudio==2.6.0',
                         '--index-url', 'https://download.pytorch.org/whl/cpu'], check=True)
-        subprocess.run([py, '-m', 'pip', 'install', '-q', 'chatterbox-tts'], check=True)
+        subprocess.run([py, '-m', 'pip', 'install', '-q', 'chatterbox-tts', 'silero-stress'], check=True)
     return py
 
 
@@ -384,7 +435,7 @@ def tts_chatterbox(text, ref=None, align=True, out_name='voice_chatterbox.wav'):
     with open(job, 'w', encoding='utf-8') as f:
         # модель говорит не больше ~40 секунд за раз — озвучиваем по предложениям
         json.dump({'parts': split_parts(text), 'ref': ref_wav, 'out': out,
-                   'exaggeration': float(env('CB_EXAGGERATION', '0.55')), 'cfg': float(env('CB_CFG', '0.5'))},
+                   'exaggeration': float(env('CB_EXAGGERATION', '0.5')), 'cfg': float(env('CB_CFG', '0.5'))},
                   f, ensure_ascii=False)
     worker = os.path.join(WORK, 'cb_worker.py')
     with open(worker, 'w', encoding='utf-8') as f:
@@ -942,7 +993,7 @@ def main():
 
     scenes = plan_scenes(words, total)
     log('сцен:', len(scenes))
-    ai = ai_plan(script, scenes, p)
+    ai = ai_plan(no_plus(script), scenes, p)
     plan = (ai or {}).get('scenes') or fallback_queries(p, len(scenes))
     find_visuals(scenes, plan, p)
 
