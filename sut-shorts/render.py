@@ -1402,7 +1402,7 @@ def build_meta(ai, p, scenes):
     credits = sorted({s['visual']['src'] for s in scenes if s.get('visual')})
     authors = sorted({s['visual']['credit'] for s in scenes if s.get('visual') and s['visual'].get('credit')})
     desc = (f"{desc_core}\n\n"
-            f"Источник: {p.get('link', '')}\n"
+            + (f"Источник: {p.get('link', '')}\n" if str(p.get('link', '')).startswith('http') else '')
             + (f"Изображения: {', '.join(credits)}\n" if credits else '')
             + (f"Фото: {'; '.join(authors)}\n" if authors else '')
             + f"\nПоддержать канал: {BOOSTY}\n\n{hashtags}")
