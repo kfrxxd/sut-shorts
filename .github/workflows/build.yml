@@ -1,0 +1,55 @@
+name: Собрать Shorts
+
+on:
+  repository_dispatch:
+    types: [build_short]
+  workflow_dispatch:
+    inputs:
+      script:
+        description: 'Текст сценария'
+        required: true
+      title:
+        description: 'Заголовок новости'
+        required: false
+
+concurrency:
+  group: shorts
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+          cache-dependency-path: sut-shorts/requirements.txt
+
+      - name: Установить ffmpeg
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+
+      - name: Установить библиотеки
+        run: pip install -q -r sut-shorts/requirements.txt
+
+      - name: Собрать видео и отправить в Telegram
+        env:
+          PAYLOAD: ${{ toJson(github.event.client_payload) }}
+          INPUT_SCRIPT: ${{ github.event.inputs.script }}
+          INPUT_TITLE: ${{ github.event.inputs.title }}
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          PEXELS_KEY: ${{ secrets.PEXELS_KEY }}
+          GEMINI_KEY: ${{ secrets.GEMINI_KEY }}
+        run: python sut-shorts/render.py
+
+      - name: Сохранить файлы ролика
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: short
+          path: sut-shorts/out/
+          retention-days: 3
