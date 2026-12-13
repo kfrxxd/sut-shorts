@@ -32,6 +32,7 @@ VOICE = os.environ.get('VOICE') or 'ru-RU-DmitryNeural'   # или ru-RU-Svetlan
 RATE = os.environ.get('VOICE_RATE') or '+12%'
 INTRO_T, OUTRO_T, TAIL = 0.6, 0.75, 0.95   # морозный переход в начале/конце, хвост после голоса, сек
 TR = {}                                     # переходы из футажей: {'in': FootageTransition, 'out': ...}
+MUSIC_MOOD = {}                             # настроение музыки, выбирает ИИ: calm | tense | upbeat | mystery
 SCENE_MIN, SCENE_MAX = 1.5, 2.6                         # длина сцены, сек
 BOOSTY = 'https://boosty.to/bezvodi_official/donate'
 UA = 'SutBezVodyShorts/1.0 (https://github.com; contact via Telegram)'
@@ -119,6 +120,24 @@ def tg(method, payload=None, files=None):
         out = subprocess.run(cmd, capture_output=True, text=True, timeout=600).stdout
         return json.loads(out or '{}')
     return http_json(url, payload or {})
+
+
+JOB = {}
+
+
+def progress(stage, pct, msg='', meta=None):
+    """Сообщает приложению Newsroom, на каком этапе сборка (если её запустили из приложения)."""
+    if not JOB.get('url') or not JOB.get('id'):
+        return
+    body = {'type': 'progress', 'job': JOB['id'], 'token': JOB.get('token'), 'stage': stage, 'pct': int(pct), 'msg': msg}
+    if meta:
+        body['meta'] = meta
+    try:
+        req = urllib.request.Request(JOB['url'], data=json.dumps(body, ensure_ascii=False).encode(),
+                                     headers={'Content-Type': 'application/json', 'User-Agent': UA}, method='POST')
+        urllib.request.urlopen(req, timeout=15).read(200)
+    except Exception as e:
+        log('progress fail', e)
 
 
 def tg_text(text):
@@ -437,6 +456,7 @@ def split_parts(text, limit=140):
 
 def tts_chatterbox(text, ref=None, align=True, out_name='voice_chatterbox.wav'):
     """Chatterbox Multilingual (MIT): открытая модель, работает на сервере GitHub, умеет клонировать голос."""
+    progress('voice', 12, 'Готовлю голос (первый запуск — дольше)…')
     py = cb_python()
     ref = ref or voice_ref()
     ref_wav = None
@@ -458,10 +478,21 @@ def tts_chatterbox(text, ref=None, align=True, out_name='voice_chatterbox.wav'):
     worker = os.path.join(WORK, 'cb_worker.py')
     with open(worker, 'w', encoding='utf-8') as f:
         f.write(CB_WORKER)
-    r = subprocess.run([py, worker, job], capture_output=True, text=True)
-    print(r.stdout[-3000:], r.stderr[-6000:], flush=True)
-    if r.returncode != 0 or not os.path.exists(out):
-        last = [ln for ln in r.stderr.strip().splitlines() if ln.strip()][-1:] or ['неизвестная ошибка']
+    n_parts = len(split_parts(text, int(env('CB_CHUNK', '140'))))
+    proc = subprocess.Popen([py, worker, job], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    import threading
+    err_lines = []
+    threading.Thread(target=lambda: err_lines.extend(proc.stderr.readlines()), daemon=True).start()
+    for line in proc.stdout:
+        print(line, end='', flush=True)
+        m = re.match(r'chatterbox (\d+)/(\d+)', line)
+        if m:
+            k = int(m.group(1))
+            progress('voice', 15 + 25 * (k - 1) / max(n_parts, 1), f'Озвучка: фраза {k} из {n_parts}')
+    proc.wait()
+    print(''.join(err_lines)[-6000:], flush=True)
+    if proc.returncode != 0 or not os.path.exists(out):
+        last = [ln for ln in ''.join(err_lines).strip().splitlines() if ln.strip()][-1:] or ['неизвестная ошибка']
         raise RuntimeError('Chatterbox: ' + last[0][:200])
     return out, (transcribe_words(out) if align else [])
 
@@ -554,11 +585,13 @@ def ai_plan(script, scenes, p):
 {scene_list}
 
 Верни JSON строго такого вида:
-{{"title": "...", "description": "...", "tags": ["..."], "scenes": [{{"query": "...", "type": "..."}}]}}
+{{"title": "...", "description": "...", "tags": ["..."], "mood": "...", "scenes": [{{"query": "...", "type": "...", "emotion": "..."}}]}}
 Правила:
 - title: цепляющее название на русском, до 70 символов, без лжи и капса, в конце " #shorts".
 - description: 2–3 предложения на русском — суть новости и почему это важно. Без ссылок и хэштегов.
 - tags: 12–15 тегов (русские и английские), без #.
+- mood: настроение фоновой музыки — calm (спокойная, познавательная) | tense (тревожная, плохие новости)
+  | upbeat (бодрая, хорошие новости, технологии, игры) | mystery (загадка, наука, космос).
 - scenes: ровно {len(scenes)} элементов, по одному на каждую сцену. query — 2–4 английских слова для поиска фото к этой сцене
   (конкретно: имя человека, название места, объект; если сцена абстрактная — визуальная метафора). type — person | place | object | event | abstract.
   emotion — реакция кота-ведущего на эту фразу: wow (удивление, восторг) | shock (ужас, плохая новость) | think (вопрос, размышление)
@@ -1144,11 +1177,31 @@ def make_bed(dur, seed=1):
     return (bed * fade / (np.abs(bed).max() + 1e-6)).astype(np.float32)
 
 
-def load_bg_music(dur):
-    """Своя музыка: положи файл assets/bg.mp3 (или .wav/.m4a/.ogg) — будет играть по кругу."""
-    for ext in ('mp3', 'wav', 'm4a', 'ogg'):
-        p = os.path.join(ASSETS, 'bg.' + ext)
-        if os.path.exists(p):
+MOOD = {'calm': 'спокойно', 'tense': 'тревожно', 'upbeat': 'бодро', 'mystery': 'загадочно'}
+
+
+def pick_music(mood=None):
+    """Трек из assets/music/. Имя файла начинается с настроения: calm_..., tense_..., upbeat_..., mystery_...
+    Берётся трек под настроение новости; если такого нет — любой. Повторы чередуются случайно."""
+    folder = os.path.join(ASSETS, 'music')
+    files = [f for f in (os.listdir(folder) if os.path.isdir(folder) else [])
+             if f.lower().endswith(('.mp3', '.wav', '.m4a', '.ogg'))]
+    if not files:
+        for ext in ('mp3', 'wav', 'm4a', 'ogg'):                  # старый вариант: один файл assets/bg.mp3
+            p = os.path.join(ASSETS, 'bg.' + ext)
+            if os.path.exists(p):
+                return p
+        return None
+    fit = [f for f in files if mood and f.lower().startswith(mood)]
+    choice = random.choice(fit or files)
+    log('музыка:', choice, '(настроение:', mood, ')')
+    return os.path.join(folder, choice)
+
+
+def load_bg_music(dur, mood=None):
+    """Своя музыка из assets/music/ (или assets/bg.mp3) — играет по кругу под длину ролика."""
+    for p in [pick_music(mood)]:
+        if p:
             out = os.path.join(WORK, 'bg.wav')
             subprocess.run(['ffmpeg', '-v', 'error', '-y', '-stream_loop', '-1', '-i', p, '-t', f'{dur:.2f}',
                             '-ac', '1', '-ar', str(SR), '-af', f'afade=t=in:d=0.8,afade=t=out:st={max(dur - 1.2, 0):.2f}:d=1.2,loudnorm=I=-20',
@@ -1184,7 +1237,7 @@ def build_audio(voice_path, total, scenes):
     # фон под голосом: своя музыка (assets/bg.mp3) или сгенерированная подложка; BG=none — без фона
     bg_mode = env('BG', 'auto')
     if bg_mode != 'none':
-        bed = load_bg_music(n / SR) if bg_mode in ('auto', 'file') else None
+        bed = load_bg_music(n / SR, MUSIC_MOOD.get('mood')) if bg_mode in ('auto', 'file') else None
         if bed is None and bg_mode != 'file':
             bed = make_bed(n / SR)
         if bed is not None:
@@ -1315,6 +1368,7 @@ def render(scenes, words, audio, total, out_path):
             src = StillSource(host_crop, n)
         zoom_flip = not zoom_flip
         base = blend_wm(src.bg.copy(), wm)
+        progress('render', 55 + 38 * i / max(len(scenes), 1), f'Монтаж: сцена {i + 1} из {len(scenes)}')
         for k in range(n):
             fr = base.copy()
             fr[:TOP_H] = src.frame(k)
@@ -1425,15 +1479,19 @@ def main():
         os.environ['ONLY_CB'] = '1'
         voice_test(p.get('script', ''))
         return
+    JOB.update((p.get('job') or {}) if isinstance(p.get('job'), dict) else {})
+    progress('start', 5, 'Сервер запущен')
     script = clean_script(p.get('script', ''))
     if len(script) < 20:
         raise RuntimeError('Сценарий пустой или слишком короткий')
     log('сценарий:', len(script), 'символов')
 
+    progress('voice', 10, 'Озвучка…')
     if p.get('voice'):
         audio, words = own_voice()
     else:
         audio, words = tts(script)
+    progress('voice', 42, 'Озвучка готова')
     TR.update(make_transitions())
     out_dur = TR['out'].dur if TR.get('out') else OUTRO_T
     total = audio_duration(audio) + max(TAIL, out_dur * 0.85)
@@ -1443,12 +1501,16 @@ def main():
 
     scenes = plan_scenes(words, total)
     log('сцен:', len(scenes))
+    progress('visuals', 45, f'Подбираю картинки: {len(scenes)} сцен')
     ai = ai_plan(no_plus(script), scenes, p)
     plan = (ai or {}).get('scenes') or fallback_queries(p, len(scenes))
     find_visuals(scenes, plan, p)
     pick_emotions(scenes, plan)
+    m = str((ai or {}).get('mood', '')).lower()
+    MUSIC_MOOD['mood'] = m if m in MOOD else None
 
     out_path = os.path.join(OUT, 'short.mp4')
+    progress('render', 55, 'Монтирую видео…')
     render(scenes, words, audio, total, out_path)
     meta = build_meta(ai, p, scenes)
     with open(os.path.join(OUT, 'meta.json'), 'w', encoding='utf-8') as f:
@@ -1456,6 +1518,7 @@ def main():
                   f, ensure_ascii=False, indent=1)
     log('готово:', out_path, os.path.getsize(out_path) // 1024, 'КБ')
 
+    progress('upload', 95, 'Отправляю в Telegram…')
     if env('TG_TOKEN'):
         cap = f"🎬 <b>Shorts готов</b>\n{esc(p.get('title', ''))}"
         r = tg('sendVideo', {'chat_id': env('TG_CHAT_ID'), 'caption': cap, 'parse_mode': 'HTML',
@@ -1466,6 +1529,8 @@ def main():
         tg_text(f"<b>Название</b> (нажми, чтобы скопировать):\n<code>{esc(meta['title'])}</code>")
         tg_text(f"<b>Описание:</b>\n<code>{esc(meta['description'])}</code>")
         tg_text(f"<b>Теги:</b>\n<code>{esc(', '.join(meta['tags']))}</code>")
+    progress('done', 100, 'Готово — видео в Telegram',
+             {'title': meta['title'], 'description': meta['description'], 'tags': ', '.join(meta['tags'])})
 
 
 if __name__ == '__main__':
@@ -1475,4 +1540,5 @@ if __name__ == '__main__':
         traceback.print_exc()
         run = f"{env('GITHUB_SERVER_URL', 'https://github.com')}/{env('GITHUB_REPOSITORY')}/actions/runs/{env('GITHUB_RUN_ID')}"
         tg_text(f"❌ Shorts не собрался: {esc(e)}\n<a href=\"{run}\">Подробнее</a>")
+        progress('error', 100, str(e)[:180])
         sys.exit(1)
