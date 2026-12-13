@@ -40,6 +40,28 @@ ASSETS = os.path.join(ROOT, 'assets')
 FONTS = os.path.join(ROOT, 'fonts')
 
 
+# Обработка голоса (выбирается переменной VOICE_FX на GitHub): studio | radio | warm | none
+LOUD = 'alimiter=limit=0.95,loudnorm=I=-14:TP=-1.5:LRA=9'
+VOICE_FX = {
+    # чистый «студийный» звук: убрать гул и шум, подчеркнуть разборчивость, выровнять громкость
+    'studio': ('highpass=f=80,afftdn=nf=-25,equalizer=f=120:t=q:w=1:g=2,equalizer=f=280:t=q:w=1.2:g=-2.5,'
+               'equalizer=f=4000:t=q:w=1.5:g=3,deesser=i=0.4,'
+               'acompressor=threshold=-18dB:ratio=3:attack=5:release=90:makeup=2,' + LOUD),
+    # плотный «дикторский/радио» звук: сильнее компрессия и присутствие, как у новостных каналов
+    'radio': ('highpass=f=90,afftdn=nf=-25,equalizer=f=150:t=q:w=1:g=3,equalizer=f=300:t=q:w=1.2:g=-3,'
+              'equalizer=f=3500:t=q:w=1.2:g=4.5,aexciter=amount=1.5:freq=5000,deesser=i=0.5,'
+              'acompressor=threshold=-22dB:ratio=5:attack=3:release=60:makeup=4,' + LOUD),
+    # мягкий «тёплый» звук: больше низа, меньше резкости
+    'warm': ('highpass=f=70,afftdn=nf=-25,bass=g=3:f=140,equalizer=f=3000:t=q:w=1.5:g=1.5,treble=g=-1.5:f=8000,'
+             'deesser=i=0.5,acompressor=threshold=-20dB:ratio=2.5:attack=8:release=120:makeup=2,' + LOUD),
+    'none': 'highpass=f=70,' + LOUD,
+}
+
+
+def voice_fx(name=None):
+    return VOICE_FX.get((name or os.environ.get('VOICE_FX') or 'studio').strip(), VOICE_FX['studio'])
+
+
 def env(k, d=''):
     return (os.environ.get(k) or d).strip()
 
@@ -781,7 +803,7 @@ def render(scenes, words, audio, total, out_path):
     make_ass(words, ass, total)
 
     vf = f"subtitles={ass}:fontsdir={FONTS}"
-    af = 'highpass=f=70,loudnorm=I=-14:TP=-1.5:LRA=11'
+    af = voice_fx()
     cmd = ['ffmpeg', '-v', 'error', '-y', '-f', 'rawvideo', '-pix_fmt', 'bgr24', '-s', f'{W}x{H}', '-r', str(FPS),
            '-i', '-', '-i', audio, '-vf', vf, '-af', af, '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20',
            '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '160k', '-t', f'{total:.3f}', '-movflags', '+faststart', out_path]
@@ -867,10 +889,13 @@ def voice_test(text):
         ref = latest_voice_file(required=False) or voice_ref()
         tg_text('⏳ Chatterbox: ставлю модель и озвучиваю ' + ('твоим голосом (из последнего голосового)…' if ref else 'стандартным голосом…'))
         wav, _ = tts_chatterbox(text, ref=ref, align=False)
-        mp3 = wav.replace('.wav', '.mp3')
-        subprocess.run(['ffmpeg', '-v', 'error', '-y', '-i', wav, '-b:a', '128k', mp3], check=True)
-        tg('sendAudio', {'chat_id': env('TG_CHAT_ID'), 'title': 'Chatterbox',
-                         'caption': 'Chatterbox: ' + ('клон голоса из твоего голосового' if ref else 'стандартный голос')}, {'audio': mp3})
+        names = {'none': 'без обработки', 'studio': 'студия (чисто, разборчиво)',
+                 'radio': 'радио (плотно, как у новостных каналов)', 'warm': 'тёплый (мягче, больше низа)'}
+        for fx, title in names.items():
+            mp3 = wav.replace('.wav', f'_{fx}.mp3')
+            subprocess.run(['ffmpeg', '-v', 'error', '-y', '-i', wav, '-af', voice_fx(fx), '-b:a', '160k', mp3], check=True)
+            tg('sendAudio', {'chat_id': env('TG_CHAT_ID'), 'title': f'Chatterbox — {fx}',
+                             'caption': f'Chatterbox, обработка «{fx}»: {title}'}, {'audio': mp3})
     except Exception as e:
         traceback.print_exc()
         tg_text(f'Chatterbox: не получилось ({esc(str(e)[:200])})')
