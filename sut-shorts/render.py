@@ -1000,6 +1000,29 @@ def bot_clips(after=0):
     return out
 
 
+def app_materials(mats):
+    """📎 Фото и видео, прикреплённые в приложении (лежат у бота в Telegram, берём по file_id)."""
+    out = []
+    for k, m in enumerate(mats or []):
+        try:
+            info = tg('getFile', {'file_id': m['id']})
+            path = info['result']['file_path']
+            ext = os.path.splitext(path)[1] or ('.mp4' if m.get('kind') == 'video' else '.jpg')
+            pth = download(f"https://api.telegram.org/file/bot{env('TG_TOKEN')}/{path}",
+                           os.path.join(WORK, f'mat_{k}{ext}'))
+            if not pth:
+                continue
+            if m.get('kind') == 'image':
+                if cv2.imread(pth) is not None:
+                    out.append(('image', pth))
+            else:
+                out.append(('video', pth))
+        except Exception as e:
+            log('material fail', k, e)
+    log('📎 материалов из приложения:', len(out))
+    return out
+
+
 def norm_video(src, dst, start=0.0, dur=8.0):
     """Приводим любое видео к лёгкому mp4 (без звука, высота до 1280) — быстрее монтаж, нет проблем с форматами."""
     try:
@@ -1107,13 +1130,23 @@ def find_visuals(scenes, plan, p):
     clips = bot_clips(p.get('clips_after', 0))
     if env('REAL_FOOTAGE').lower() in ('1', 'on', 'true', 'yes', 'да') and link.startswith('http'):
         clips = post_videos(link) + clips
-    segs = make_segments(clips)
+    mats = app_materials(p.get('materials'))
+    # свои материалы: фото — как есть, видео — кусками по ~2.4 с; потом клипы из бота и видео из поста
+    own = []
+    for kind, path in mats:
+        if kind == 'image':
+            own.append({'kind': 'image', 'path': path, 'src': 'свои кадры', 'ready': True})
+        else:
+            own += [{'kind': 'video', 'path': sp, 'src': 'свои кадры', 'ready': True}
+                    for sp in make_segments([path], max_total=6)]
+    own += [{'kind': 'video', 'path': sp, 'src': 'живые кадры', 'ready': True} for sp in make_segments(clips)]
     src_urls = []
     if link.startswith('http') and 'news.google' not in link:
         src_urls = [link]
     elif link.startswith('idea:'):
         src_urls = gemini_sources(p.get('title', ''))
     shot_done = False
+    n_free = sum(1 for s in scenes if not s['host'])
     progress('visuals', 48, 'Подбираю кадры под каждую фразу…')
     for i, s in enumerate(scenes):
         if s['host']:
@@ -1123,8 +1156,8 @@ def find_visuals(scenes, plan, p):
         vis = str(pl.get('visual') or 'video')
         typ = str(pl.get('type') or 'event')
         pick = None
-        if segs and vis in ('video', 'number', 'place') and (i == 0 or i % 2 == 0):
-            pick = {'kind': 'video', 'path': segs.pop(0), 'src': 'живые кадры', 'ready': True}
+        if own and vis != 'source' and (i == 0 or i % 2 == 0 or len(own) > n_free // 2):
+            pick = own.pop(0)
         elif vis == 'source' and src_urls and not shot_done:
             path = screenshot_card(src_urls[0], i)
             if path:
@@ -2005,6 +2038,8 @@ def punch_in(img, t_local):
 # ---------------------------------------------------------------- сборка
 def render(scenes, words, audio, total, out_path):
     host_img = cv2.imread(os.path.join(ASSETS, 'host.jpg'))
+    if host_img is None:
+        raise RuntimeError('нет файла assets/host.jpg — загрузи папку assets в репозиторий')
     hh = host_img.shape[0]
     host_crop = host_img[int(hh * 0.15):int(hh * 0.80)]       # кот + стол + логотип
     studio = make_studio(host_img)
