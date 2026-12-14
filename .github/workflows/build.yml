@@ -54,6 +54,12 @@ jobs:
           CLIP_HOURS: ${{ vars.CLIP_HOURS }}
           WM_OPACITY: ${{ vars.WM_OPACITY }}
           CB_EXAGGERATION: ${{ vars.CB_EXAGGERATION }}
+          CB_CFG: ${{ vars.CB_CFG }}
+          VOICE_SPEED: ${{ vars.VOICE_SPEED }}
+          VOICE_GAP: ${{ vars.VOICE_GAP }}
+          BG_LEVEL: ${{ vars.BG_LEVEL }}
+          DUCK: ${{ vars.DUCK }}
+          SFX_LEVEL: ${{ vars.SFX_LEVEL }}
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
           PEXELS_KEY: ${{ secrets.PEXELS_KEY }}
