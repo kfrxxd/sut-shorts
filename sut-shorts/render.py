@@ -125,13 +125,15 @@ def tg(method, payload=None, files=None):
 JOB = {}
 
 
-def progress(stage, pct, msg='', meta=None):
+def progress(stage, pct, msg='', meta=None, extra=None):
     """Сообщает приложению Newsroom, на каком этапе сборка (если её запустили из приложения)."""
     if not str(JOB.get('url', '')).startswith('https://') or not JOB.get('id'):
         return
     body = {'type': 'progress', 'job': JOB['id'], 'token': JOB.get('token'), 'stage': stage, 'pct': int(pct), 'msg': msg}
     if meta:
         body['meta'] = meta
+    if extra:
+        body.update(extra)
     try:
         req = urllib.request.Request(JOB['url'], data=json.dumps(body, ensure_ascii=False).encode(),
                                      headers={'Content-Type': 'application/json', 'User-Agent': UA}, method='POST')
@@ -251,7 +253,8 @@ def tts_gemini(text, voice=None, align=True):
     except Exception:
         names = []
     names = names or ['models/gemini-2.5-flash-preview-tts']
-    prompt = ('Прочитай как диктор новостей: уверенно, живо, в среднем темпе, без пауз между фразами. Текст: ' + text)
+    prompt = ('Прочитай как популярный автор YouTube Shorts: быстро, энергично, с живой интонацией, '
+              'с ударением на главных словах и цифрах, удивляйся неожиданным фактам, почти без пауз между фразами. Текст: ' + text)
     last = None
     for name in names[:3]:
         try:
@@ -288,6 +291,74 @@ def tts_google(text):
     return fast, transcribe_words(fast)
 
 
+def tighten_voice(path, words):
+    """Как у топовых Shorts: убираем длинные паузы и чуть ускоряем речь (высота голоса не меняется).
+    VOICE_GAP — максимальная пауза в секундах (по умолчанию 0.09), VOICE_SPEED — ускорение (по умолчанию 1.08)."""
+    gap = float(env('VOICE_GAP', '0.09'))
+    speed = float(env('VOICE_SPEED', '1.08'))
+    rate = 24000
+    raw = os.path.join(WORK, 'tight_in.f32')
+    subprocess.run(['ffmpeg', '-v', 'error', '-y', '-i', path, '-ac', '1', '-ar', str(rate), '-f', 'f32le', raw], check=True)
+    x = np.fromfile(raw, np.float32)
+    hop = int(0.01 * rate)
+    nfr = len(x) // hop
+    if nfr < 10:
+        return path, words
+    e = np.sqrt((x[:nfr * hop].reshape(nfr, hop) ** 2).mean(1) + 1e-12)
+    db = 20 * np.log10(e / (e.max() + 1e-9))
+    loud = db > -38
+    k = np.ones(3, bool)
+    loud = np.convolve(loud, k, 'same') > 0                       # не режем тихие согласные
+    keep = np.ones(nfr, bool)
+    i = 0
+    while i < nfr:
+        if not loud[i]:
+            j = i
+            while j < nfr and not loud[j]:
+                j += 1
+            is_edge = i == 0 or j == nfr
+            allow = int((0.04 if is_edge else gap) * 100)
+            run = j - i
+            if run > allow:
+                a = i + allow // 2 if not (i == 0) else i
+                keep[a:a + run - allow] = False
+            i = j
+        else:
+            i += 1
+    old_t = np.arange(nfr + 1) * 0.01
+    new_t = np.concatenate([[0], np.cumsum(keep)]) * 0.01         # время после вырезания пауз
+    segs, out = [], []
+    i = 0
+    while i < nfr:
+        if keep[i]:
+            j = i
+            while j < nfr and keep[j]:
+                j += 1
+            segs.append((i * hop, j * hop))
+            i = j
+        else:
+            i += 1
+    fade = int(0.005 * rate)
+    for a, b in segs:
+        seg = x[a:b].copy()
+        if len(seg) > 2 * fade:
+            seg[:fade] *= np.linspace(0, 1, fade)
+            seg[-fade:] *= np.linspace(1, 0, fade)
+        out.append(seg)
+    y = np.concatenate(out) if out else x
+    tmp = os.path.join(WORK, 'tight_mid.f32')
+    y.astype(np.float32).tofile(tmp)
+    dst = os.path.join(WORK, 'voice_tight.wav')
+    subprocess.run(['ffmpeg', '-v', 'error', '-y', '-f', 'f32le', '-ar', str(rate), '-ac', '1', '-i', tmp,
+                    '-af', f'atempo={speed:.3f}', dst], check=True)
+
+    def mp(t):
+        return float(np.interp(t, old_t, new_t)) / speed
+    new_words = [[mp(w[0]), max(mp(w[1]), mp(w[0]) + 0.05), w[2]] for w in words]
+    log(f'голос: паузы убраны, {len(x) / rate:.1f} c → {len(y) / rate / speed:.1f} c')
+    return dst, new_words
+
+
 def tts(text):
     errors = []
     order = [tts_edge, tts_gemini, tts_google]
@@ -299,6 +370,10 @@ def tts(text):
         try:
             audio, words = fn(text if fn is tts_chatterbox else no_plus(text))
             log('голос:', fn.__name__)
+            try:
+                audio, words = tighten_voice(audio, words)
+            except Exception as e:
+                log('tighten fail', e)
             return audio, words
         except Exception as e:
             errors.append(str(e)[:160])
@@ -473,7 +548,7 @@ def tts_chatterbox(text, ref=None, align=True, out_name='voice_chatterbox.wav'):
         # модель говорит не больше ~40 секунд за раз — озвучиваем по предложениям
         json.dump({'parts': split_parts(text, int(env('CB_CHUNK', '140'))), 'ref': ref_wav, 'out': out,
                    'gap': float(env('CB_GAP', '0.22')),
-                   'exaggeration': float(env('CB_EXAGGERATION', '0.5')), 'cfg': float(env('CB_CFG', '0.5'))},
+                   'exaggeration': float(env('CB_EXAGGERATION', '0.65')), 'cfg': float(env('CB_CFG', '0.35'))},
                   f, ensure_ascii=False)
     worker = os.path.join(WORK, 'cb_worker.py')
     with open(worker, 'w', encoding='utf-8') as f:
@@ -890,7 +965,7 @@ def post_videos(link):
 CLIP_UPDATE = {}
 
 
-def bot_clips():
+def bot_clips(after=0):
     """Твои клипы: видео, присланные боту за последние CLIP_HOURS часов (по умолчанию 6)."""
     if not env('TG_TOKEN'):
         return []
@@ -903,14 +978,15 @@ def bot_clips():
     out = []
     for u in (upd.get('result') or []):
         m = u.get('message') or {}
-        if str((m.get('chat') or {}).get('id')) != chat or time.time() - m.get('date', 0) > hours * 3600:
+        if str((m.get('chat') or {}).get('id')) != chat or time.time() - m.get('date', 0) > hours * 3600 \
+                or m.get('date', 0) <= float(after or 0):         # уже были в прошлом ролике
             continue
         doc = m.get('document') or {}
         v = m.get('video') or m.get('video_note') or m.get('animation') or \
             (doc if str(doc.get('mime_type', '')).startswith('video') else None)
         if not v:
             continue
-        CLIP_UPDATE['last'] = max(CLIP_UPDATE.get('last', 0), u['update_id'])
+        CLIP_UPDATE['date'] = max(CLIP_UPDATE.get('date', 0), m.get('date', 0))
         try:
             info = tg('getFile', {'file_id': v['file_id']})
             path = info['result']['file_path']
@@ -1028,7 +1104,7 @@ def find_visuals(scenes, plan, p):
     article = p.get('image') or ''
     link = str(p.get('link', ''))
     progress('visuals', 46, 'Ищу живые кадры…')
-    clips = bot_clips()
+    clips = bot_clips(p.get('clips_after', 0))
     if env('REAL_FOOTAGE').lower() in ('1', 'on', 'true', 'yes', 'да') and link.startswith('http'):
         clips = post_videos(link) + clips
     segs = make_segments(clips)
@@ -1073,6 +1149,7 @@ def find_visuals(scenes, plan, p):
                 used.add(pick['url'])
         s['visual'] = pick
         s['query'] = q
+        s['vis_type'] = 'source' if (pick or {}).get('card') else vis
     # первая сцена: живые кадры > фото из самой новости > подобранное
     if article and not scenes[0]['host'] and not (scenes[0].get('visual') or {}).get('ready'):
         scenes[0]['visual'] = {'kind': 'image', 'url': article, 'src': 'статья'}
@@ -1083,6 +1160,7 @@ def find_visuals(scenes, plan, p):
             path = screenshot_card(src_urls[0], j)
             if path:
                 scenes[j]['visual'] = {'kind': 'image', 'path': path, 'src': domain(src_urls[0]), 'ready': True, 'card': True}
+                scenes[j]['vis_type'] = 'source'
     # скачиваем
     progress('visuals', 52, 'Скачиваю кадры…')
     for i, s in enumerate(scenes):
@@ -1513,7 +1591,10 @@ def load_bg_music(dur, mood=None):
         if p:
             out = os.path.join(WORK, 'bg.wav')
             subprocess.run(['ffmpeg', '-v', 'error', '-y', '-stream_loop', '-1', '-i', p, '-t', f'{dur:.2f}',
-                            '-ac', '1', '-ar', str(SR), '-af', f'afade=t=in:d=0.8,afade=t=out:st={max(dur - 1.2, 0):.2f}:d=1.2,loudnorm=I=-20',
+                            '-ac', '1', '-ar', str(SR), '-af', f'afade=t=in:d=0.8,afade=t=out:st={max(dur - 1.2, 0):.2f}:d=1.2,'
+                            # освобождаем место под голос: убираем «бубнёж» и середину, где живёт речь
+                            'highpass=f=45,equalizer=f=350:t=q:w=1.2:g=-3,equalizer=f=2500:t=q:w=1.4:g=-6,'
+                            'acompressor=threshold=-20dB:ratio=2:attack=20:release=250,loudnorm=I=-20',
                             out], check=True)
             import wave
             with wave.open(out, 'rb') as w:
@@ -1521,19 +1602,166 @@ def load_bg_music(dur, mood=None):
     return None
 
 
+# ---------------------------------------------------------------- звуковой дизайн (как у топовых Shorts)
+def _band_noise(dur, f_from, f_to, width=0.8, seed=0, env_peak=0.7):
+    """Шум, «прокатывающийся» по частотам (основа для свистов и вжухов). Синтез через спектр — быстро."""
+    n = int(dur * SR)
+    rng = np.random.default_rng(seed)
+    win, hop = 1024, 256
+    frames = max(1 + (n - win) // hop, 2)
+    freqs = np.fft.rfftfreq(win, 1 / SR)
+    lf = np.log2(np.maximum(freqs, 20))
+    out = np.zeros(frames * hop + win, np.float32)
+    w = np.hanning(win).astype(np.float32)
+    for k in range(frames):
+        t = k / (frames - 1)
+        fc = math.exp(math.log(f_from) + (math.log(f_to) - math.log(f_from)) * t)
+        mag = np.exp(-0.5 * ((lf - math.log2(fc)) / width) ** 2)
+        spec = mag * np.exp(1j * rng.uniform(0, 2 * np.pi, len(freqs)))
+        out[k * hop:k * hop + win] += np.fft.irfft(spec, win).astype(np.float32) * w
+    out = out[:n]
+    t = np.linspace(0, 1, n, dtype=np.float32)
+    a = np.where(t < env_peak, (t / env_peak) ** 2, ((1 - t) / (1 - env_peak)) ** 1.5)
+    out *= a
+    return out / (np.abs(out).max() + 1e-9)
+
+
+def sfx_swish(seed=0, dur=0.22):
+    """Короткий резкий «свист» на склейку."""
+    up = seed % 2 == 0
+    return _band_noise(dur, 1500 if up else 6000, 7000 if up else 1800, 0.55, seed, 0.75) * 0.9
+
+
+def sfx_whoosh2(dur=0.6, seed=1):
+    """Плотный «вжух» с низом — вход и выход ролика."""
+    hi = _band_noise(dur, 400, 5000, 0.9, seed, 0.8)
+    lo = _band_noise(dur, 80, 400, 0.7, seed + 50, 0.8)
+    x = hi * 0.8 + lo * 0.6
+    return x / (np.abs(x).max() + 1e-9)
+
+
+def sfx_hit():
+    """Удар «бум» с хлопком — хук и поворот."""
+    n = int(0.9 * SR)
+    t = np.arange(n) / SR
+    f = 70 * np.exp(-t * 6) + 42
+    sub = np.sin(2 * math.pi * np.cumsum(f) / SR) * np.exp(-t * 4.5)
+    crack = _band_noise(0.12, 2500, 900, 1.2, 9, 0.05)
+    x = sub.astype(np.float32)
+    x[:len(crack)] += crack * 0.55
+    return x / (np.abs(x).max() + 1e-9)
+
+
+def sfx_riser(dur=1.1, seed=4):
+    """Нарастание перед поворотом."""
+    n = int(dur * SR)
+    t = np.arange(n) / SR
+    tone = np.sin(2 * math.pi * np.cumsum(220 * 2 ** (2 * t / dur)) / SR) * (t / dur) ** 2 * 0.35
+    x = _band_noise(dur, 300, 6000, 0.7, seed, 0.97) * 0.8 + tone.astype(np.float32)
+    return x / (np.abs(x).max() + 1e-9)
+
+
+def sfx_click():
+    """Щелчок мыши — появление скрина источника."""
+    n = int(0.06 * SR)
+    t = np.arange(n) / SR
+    x = np.random.default_rng(5).standard_normal(n) * np.exp(-t * 260)
+    x += np.sin(2 * math.pi * 3200 * t) * np.exp(-t * 180) * 0.6
+    x2 = np.zeros(int(0.11 * SR), np.float32)
+    x2[:n] += x * 0.6
+    x2[int(0.05 * SR):int(0.05 * SR) + n] += x
+    return x2 / (np.abs(x2).max() + 1e-9)
+
+
+def sfx_shutter():
+    """Затвор фотоаппарата — фото человека."""
+    a = sfx_click()
+    x = np.zeros(int(0.07 * SR) + len(a), np.float32)
+    x[:len(a)] += a
+    x[int(0.07 * SR):int(0.07 * SR) + len(a)] += a * 0.8
+    return x / (np.abs(x).max() + 1e-9)
+
+
+def sfx_ding(f0=1568):
+    """Звонкий «дзынь» — цифра на экране."""
+    n = int(0.8 * SR)
+    t = np.arange(n) / SR
+    x = sum(np.sin(2 * math.pi * f0 * m * t) * np.exp(-t * d) * g
+            for m, d, g in [(1, 5, 1), (2.76, 9, .35), (5.4, 14, .15)])
+    x *= np.minimum(1, t / 0.002)
+    return (x / np.abs(x).max()).astype(np.float32)
+
+
+def sfx_pop2():
+    """Мягкий «поп» — выпрыгивание плашки."""
+    n = int(0.14 * SR)
+    t = np.arange(n) / SR
+    f = 1400 * np.exp(-t * 40) + 300
+    x = np.sin(2 * math.pi * np.cumsum(f) / SR) * np.exp(-t * 30)
+    return (x / np.abs(x).max()).astype(np.float32)
+
+
+def sfx_boing():
+    """Мультяшный «боинг» — реакция кота."""
+    n = int(0.45 * SR)
+    t = np.arange(n) / SR
+    f = 330 + 120 * np.sin(2 * math.pi * 14 * t) * np.exp(-t * 4) + 200 * np.exp(-t * 10)
+    x = np.sin(2 * math.pi * np.cumsum(f) / SR) * np.exp(-t * 6) * np.minimum(1, t / 0.004)
+    return (x / np.abs(x).max()).astype(np.float32)
+
+
+SFX_CACHE = {}
+
+
+def load_sfx(role):
+    """Готовые звуки из assets/sfx/: файлы, имя которых начинается с роли (whoosh1.mp3, whoosh_fast.wav …).
+    Возвращает список (звук, позиция пика в секундах). Нет файлов — пустой список (звук просто не ставим)."""
+    if role in SFX_CACHE:
+        return SFX_CACHE[role]
+    out = []
+    d = os.path.join(ASSETS, 'sfx')
+    files = sorted(f for f in (os.listdir(d) if os.path.isdir(d) else [])
+                   if f.lower().startswith(role) and f.lower().endswith(('.mp3', '.wav', '.ogg', '.m4a')))
+    for k, f in enumerate(files[:6]):
+        try:
+            raw = os.path.join(WORK, f'sfx_{role}_{k}.f32')
+            subprocess.run(['ffmpeg', '-v', 'error', '-y', '-i', os.path.join(d, f), '-t', '4', '-ac', '1', '-ar', str(SR),
+                            '-af', 'silenceremove=start_periods=1:start_threshold=-50dB,afade=t=out:st=3.6:d=0.4',
+                            '-f', 'f32le', raw], check=True)
+            x = np.fromfile(raw, np.float32)
+            if len(x) < 200:
+                continue
+            x /= (np.abs(x).max() + 1e-9)
+            e = np.convolve(np.abs(x), np.ones(480, np.float32) / 480, 'same')
+            out.append((x, float(np.argmax(e)) / SR))
+        except Exception as ex:
+            log('sfx fail', f, ex)
+    if not out and env('SFX_SYNTH') == '1':                       # запасной вариант — встроенные звуки
+        synth = {'whoosh': [sfx_swish(k) for k in range(3)], 'impact': [sfx_hit()], 'pop': [sfx_pop2()],
+                 'ding': [sfx_ding()], 'click': [sfx_click()], 'shutter': [sfx_shutter()], 'riser': [sfx_riser()],
+                 'cartoon': [sfx_boing()]}.get(role, [])
+        out = [(x, float(np.argmax(np.abs(x))) / SR) for x in synth]
+    log(f'звуки {role}:', len(out))
+    SFX_CACHE[role] = out
+    return out
+
+
+TWIST_RE = re.compile(r'^(но|однако|а теперь|и вот|самое (странное|интересное|главное)|представь|при этом)\b|поворот', re.I)
+
+
 def duck(voice, n):
-    """Огибающая голоса: фон тише, когда говорит голос, и чуть громче в паузах."""
+    """Огибающая голоса: музыка чуть тише под голосом, но не пропадает (как у референсов)."""
     v = np.zeros(n, np.float32)
     v[:min(len(voice), n)] = np.abs(voice[:n])
     win = int(0.05 * SR)
-    env = np.convolve(v, np.ones(win, np.float32) / win, mode='same')
-    env = np.convolve(env, np.ones(int(0.25 * SR), np.float32) / int(0.25 * SR), mode='same')   # плавно
-    talk = np.clip(env / (env.max() * 0.25 + 1e-6), 0, 1)
-    return 1 - 0.55 * talk
+    e = np.convolve(v, np.ones(win, np.float32) / win, mode='same')
+    e = np.convolve(e, np.ones(int(0.3 * SR), np.float32) / int(0.3 * SR), mode='same')
+    talk = np.clip(e / (e.max() * 0.25 + 1e-6), 0, 1)
+    return 1 - float(env('DUCK', '0.35')) * talk
 
 
 def build_audio(voice_path, total, scenes):
-    """Голос с обработкой + звуки: переходы, склейки, появление кота."""
+    """Голос + музыка + звуковые акценты на каждом событии кадра."""
     vwav = os.path.join(WORK, 'voice_fx.wav')
     subprocess.run(['ffmpeg', '-v', 'error', '-y', '-i', voice_path, '-af', voice_fx(), '-ac', '1', '-ar', str(SR),
                     vwav], check=True)
@@ -1543,7 +1771,7 @@ def build_audio(voice_path, total, scenes):
     n = int((total + 0.2) * SR)
     mix = np.zeros(n, np.float32)
     mix[:min(len(voice), n)] += voice[:n]
-    # фон под голосом: своя музыка (assets/bg.mp3) или сгенерированная подложка; BG=none — без фона
+    # музыка: громче, чем раньше, и не «проваливается» под голосом
     bg_mode = env('BG', 'auto')
     if bg_mode != 'none':
         bed = load_bg_music(n / SR, MUSIC_MOOD.get('mood')) if bg_mode in ('auto', 'file') else None
@@ -1551,7 +1779,7 @@ def build_audio(voice_path, total, scenes):
             bed = make_bed(n / SR)
         if bed is not None:
             bed = np.pad(bed, (0, max(0, n - len(bed))))[:n]
-            mix += bed * duck(voice, n) * float(env('BG_LEVEL', '0.14'))
+            mix += bed * duck(voice, n) * float(env('BG_LEVEL', '0.42'))
     lvl = float(env('SFX_LEVEL', '1.0'))
     if lvl <= 0:
         return vwav
@@ -1570,27 +1798,56 @@ def build_audio(voice_path, total, scenes):
         except Exception:
             return None
 
+    counter = {}
+
+    def put(role, at, gain, peak_at=False):
+        """Ставит звук роли; peak_at=True — так, чтобы самый громкий момент пришёлся ровно на `at` (склейка)."""
+        lib = load_sfx(role)
+        if not lib:
+            return False
+        k = counter.get(role, 0)
+        counter[role] = k + 1
+        x, pk = lib[k % len(lib)]
+        add(x, at - pk if peak_at else at, gain)
+        return True
+
+    # вход: звук перехода + удар на хук
     tin, tout = TR.get('in'), TR.get('out')
     snd = load_wav(tin.sound, tin.snd_from) if tin else None
     if snd is not None:
-        add(snd, 0.0, float(env('TR_VOLUME', '0.6')))                    # родной звук перехода
+        add(snd, 0.0, float(env('TR_VOLUME', '0.6')))
     else:
-        add(sfx_whoosh(0.55, True, 1), 0.0, 0.35)                        # вход: «вжух»
-        add(sfx_shimmer(), 0.0, 0.10)
-    add(sfx_boom(), 0.05, 0.22)
-    for k, s in enumerate(scenes[1:], 1):                                 # тихий «вжух» на каждой склейке
-        if s.get('emotion') or s.get('react'):
-            add(sfx_pop(), s['start'], 0.22)
+        put('whoosh', 0.0, 0.35)
+    put('impact', 0.0, 0.40)
+    twist_done = False
+    for k, s in enumerate(scenes):
+        st = s['start']
+        if k > 0:
+            if not twist_done and TWIST_RE.search(s['text'].strip()):   # поворот: нарастание и удар
+                for x, pk in load_sfx('riser')[:1]:
+                    add(x, st - pk, 0.22)
+                put('impact', st, 0.40)
+                twist_done = True
+            elif s.get('emotion') and s['emotion'] != 'desk':
+                put('cartoon', st, 0.30) or put('pop', st, 0.30)
+            else:
+                put('whoosh', st, float(env('WHOOSH_LEVEL', '0.22')), peak_at=True)   # «вжух» на каждой склейке
+        vt = s.get('vis_type')
+        if vt == 'source':
+            put('click', st + 0.10, 0.40)
+        elif vt == 'person':
+            put('shutter', st + 0.02, 0.30)
         if s.get('callout'):
-            add(sfx_pop(), s['start'] + 0.12, 0.30)
-        else:
-            add(sfx_whoosh(0.28, True, 10 + k), s['start'] - 0.2, 0.09)
+            put('pop', st + 0.12, 0.35)
+            if re.search(r'\d', s['callout']):
+                put('ding', st + 0.14, 0.18)
+        if s.get('react'):
+            put('cartoon', st + 0.02, 0.28) or put('pop', st + 0.02, 0.25)
     snd = load_wav(tout.sound) if tout else None
     if snd is not None:
         add(snd, total - tout.dur, float(env('TR_VOLUME', '0.6')))
     else:
-        add(sfx_whoosh(0.8, False, 5), total - OUTRO_T - 0.05, 0.30)      # выход
-        add(sfx_shimmer(), total - OUTRO_T + 0.1, 0.10)
+        put('whoosh', total - OUTRO_T, 0.35, peak_at=True)
     peak = np.abs(mix).max()
     if peak > 0.98:
         mix *= 0.98 / peak
@@ -1759,7 +2016,7 @@ def render(scenes, words, audio, total, out_path):
 
     vf = f"subtitles={ass}:fontsdir={FONTS}"
     cmd = ['ffmpeg', '-v', 'error', '-y', '-f', 'rawvideo', '-pix_fmt', 'bgr24', '-s', f'{W}x{H}', '-r', str(FPS),
-           '-i', '-', '-i', mix, '-vf', vf, '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20',
+           '-i', '-', '-i', mix, '-vf', vf, '-af', 'alimiter=limit=0.95,loudnorm=I=-14:TP=-1.5:LRA=11', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20',
            '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '192k', '-t', f'{total:.3f}', '-movflags', '+faststart', out_path]
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
     frame_no = 0
@@ -1862,8 +2119,8 @@ def voice_test(text):
             tg('sendAudio', {'chat_id': env('TG_CHAT_ID'), 'title': v, 'caption': f'Microsoft: {v}'}, {'audio': mp3})
         except Exception as e:
             tg_text(f'Microsoft {v}: не ответил ({esc(str(e)[:120])})')
-    gem = {'Charon': 'спокойный, «информационный»', 'Orus': 'твёрдый', 'Fenrir': 'энергичный',
-           'Iapetus': 'чёткий', 'Algieba': 'мягкий', 'Kore': 'женский, уверенный', 'Erinome': 'женский, чёткий'}
+    gem = {'Puck': 'бодрый, молодой', 'Fenrir': 'возбуждённый, быстрый', 'Sadachbia': 'живой, яркий',
+           'Achird': 'дружелюбный', 'Zubenelgenubi': 'разговорный', 'Laomedeia': 'женский, бодрый'}
     for v, d in ({} if only_cb else gem).items():
         try:
             wav, _ = tts_gemini(text, voice=v, align=False)
@@ -1966,10 +2223,9 @@ def main():
         tg_text(f"<b>Название</b> (нажми, чтобы скопировать):\n<code>{esc(meta['title'])}</code>")
         tg_text(f"<b>Описание:</b>\n<code>{esc(meta['description'])}</code>")
         tg_text(f"<b>Теги:</b>\n<code>{esc(', '.join(meta['tags']))}</code>")
-        if CLIP_UPDATE.get('last'):                      # твои клипы использованы — больше не берём их
-            tg('getUpdates', {'offset': CLIP_UPDATE['last'] + 1, 'limit': 1})
     progress('done', 100, 'Готово — видео в Telegram',
-             {'title': meta['title'], 'description': meta['description'], 'tags': ', '.join(meta['tags'])})
+             {'title': meta['title'], 'description': meta['description'], 'tags': ', '.join(meta['tags'])},
+             {'clips_t': CLIP_UPDATE.get('date', 0)})
 
 
 if __name__ == '__main__':
