@@ -2452,8 +2452,24 @@ def write_otio(root, tracks, total):
                '<fielddominance>none</fielddominance></samplecharacteristics></format>')
         x = x.replace('<format/>', fmt, 1)
         open(xp, 'w', encoding='utf-8').write(x)
+        import xml.etree.ElementTree as ET
+        tree = ET.parse(xp)
+        # DaVinci/Premiere: у звуковых клипов должен быть указан канал, иначе они беззвучные
+        for aud in tree.getroot().iter('audio'):
+            for clip in aud.iter('clipitem'):
+                if clip.find('sourcetrack') is None:
+                    stx = ET.SubElement(clip, 'sourcetrack')
+                    ET.SubElement(stx, 'mediatype').text = 'audio'
+                    ET.SubElement(stx, 'trackindex').text = '1'
+                for fmed in clip.iter('media'):
+                    fa = fmed.find('audio')
+                    if fa is not None and len(fa) == 0:
+                        sc = ET.SubElement(fa, 'samplecharacteristics')
+                        ET.SubElement(sc, 'depth').text = '16'
+                        ET.SubElement(sc, 'samplerate').text = str(SR)
+                        ET.SubElement(fa, 'channelcount').text = '1'
+        tree.write(xp, encoding='utf-8', xml_declaration=True)
         if any(k == 'audio_off' for _, k, _ in tracks):      # звук слоёв выключен — играет готовый ролик
-            import xml.etree.ElementTree as ET
             tree = ET.parse(xp)
             for tr in tree.getroot().iter('track'):
                 names = [n.text or '' for n in tr.iter('name')]
