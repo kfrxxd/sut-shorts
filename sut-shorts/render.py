@@ -2386,20 +2386,19 @@ def write_mlt(path, tracks, total):
                        f'<property name="shotcut:caption">{xe(os.path.basename(it["rel"]))}</property></producer>')
             body.append(f'<entry producer="p{pid}" in="0" out="{n - 1}"/>')
             pos = st + n
-        tag = 'audio' if kind == 'audio' else 'video'
+        tag = 'audio' if kind.startswith('audio') else 'video'
         out.append(f'<playlist id="pl{ti}"><property name="shotcut:{tag}">1</property>'
                    f'<property name="shotcut:name">{xe(name)}</property>' + ''.join(body) + '</playlist>')
         pl_ids.append((f'pl{ti}', kind))
-    trk = ['<track producer="background"/>'] + [
-        f'<track producer="{i}"' + (' hide="video"' if k == 'audio' else ' hide="audio"' if k != 'audio' and k != 'av' else '') + '/>'
-        for i, k in pl_ids]
+    hide = {'audio': ' hide="video"', 'audio_off': ' hide="both"', 'video': ' hide="audio"', 'av': ''}
+    trk = ['<track producer="background"/>'] + [f'<track producer="{i}"{hide.get(k, "")}/>' for i, k in pl_ids]
     trans = []
     for n, (i, k) in enumerate(pl_ids, start=1):
-        if k == 'audio':
+        if k != 'video':
             trans.append(f'<transition><property name="a_track">0</property><property name="b_track">{n}</property>'
                          '<property name="mlt_service">mix</property><property name="always_active">1</property>'
                          '<property name="sum">1</property></transition>')
-        else:
+        if k in ('video', 'av'):
             trans.append(f'<transition><property name="a_track">0</property><property name="b_track">{n}</property>'
                          '<property name="version">0.1</property><property name="mlt_service">frei0r.cairoblend</property>'
                          '<property name="always_active">1</property><property name="disable">0</property></transition>')
@@ -2420,8 +2419,15 @@ def write_otio(root, tracks, total):
     rt = lambda t: otio.opentime.RationalTime(round(t * FPS), FPS)
     tl = otio.schema.Timeline(name='Суть без Воды')
     tl.global_start_time = rt(0)
+    expanded = []
     for name, kind, items in tracks:
-        tr = otio.schema.Track(name=name, kind=otio.schema.TrackKind.Audio if kind == 'audio' else otio.schema.TrackKind.Video)
+        if kind == 'av':
+            expanded += [(name, 'video', items), (name + ' (звук)', 'audio', items)]
+        else:
+            expanded.append((name, kind, items))
+    for name, kind, items in expanded:
+        tr = otio.schema.Track(name=name, kind=otio.schema.TrackKind.Audio if kind.startswith('audio') else otio.schema.TrackKind.Video)
+        tr.enabled = kind != 'audio_off'
         pos = 0.0
         for it in sorted(items, key=lambda x: x['start']):
             st = max(it['start'], pos)
@@ -2446,11 +2452,23 @@ def write_otio(root, tracks, total):
                '<fielddominance>none</fielddominance></samplecharacteristics></format>')
         x = x.replace('<format/>', fmt, 1)
         open(xp, 'w', encoding='utf-8').write(x)
+        if any(k == 'audio_off' for _, k, _ in tracks):      # звук слоёв выключен — играет готовый ролик
+            import xml.etree.ElementTree as ET
+            tree = ET.parse(xp)
+            for tr in tree.getroot().iter('track'):
+                names = [n.text or '' for n in tr.iter('name')]
+                if any(n.endswith('.wav') for n in names):
+                    en = tr.find('enabled')
+                    if en is None:
+                        en = ET.Element('enabled')
+                        tr.append(en)
+                    en.text = 'FALSE'
+            tree.write(xp, encoding='utf-8', xml_declaration=True)
     except Exception as e:
         log('fcp xml fail', e)
 
 
-def make_project(scenes, words, total, meta):
+def make_project(scenes, words, total, meta, final=None):
     """📦 Проект для любого редактора: все дорожки уже разложены (видео, мемы, цифры, кот, титры, голос, музыка, звуки).
     Shotcut — proekt_shotcut.mlt, Premiere / DaVinci — proekt_premiere_davinci.xml. Всё в ishodniki.zip."""
     progress('upload', 93, 'Собираю проект для монтажа…')
@@ -2465,7 +2483,7 @@ def make_project(scenes, words, total, meta):
         dur = s['end'] - s['start']
         name = f"{i + 1:02d}_{s['start']:05.2f}-{s['end']:05.2f}.mp4"
         subprocess.run(['ffmpeg', '-v', 'error', '-y', '-ss', f"{s['start']:.3f}", '-i', clean,
-                        '-t', f"{dur:.3f}", '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-an',
+                        '-t', f"{dur:.3f}", '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-an',
                         os.path.join(root, '1_scenes', name)], check=False)
         V1.append({'start': s['start'], 'dur': dur, 'rel': f'1_scenes/{name}'})
         v = s.get('visual') or {}
@@ -2526,7 +2544,14 @@ def make_project(scenes, words, total, meta):
         for k, (a, b, w) in enumerate(words):
             f.write(f'{k + 1}\n{srt_time(a)} --> {srt_time(max(b, a + 0.08))}\n{w}\n\n')
     tracks = [('V1 Сцены', 'video', V1), ('V2 Мемы', 'video', V2), ('V3 Кот', 'video', V4),
-              ('V4 Цифры', 'video', V3), ('V5 Титры', 'video', V5)] + [(f'A{k + 1} {nm}', 'audio', it) for k, (nm, it) in enumerate(A)]
+              ('V4 Цифры', 'video', V3), ('V5 Титры', 'video', V5)]
+    has_final = bool(final and os.path.exists(final))
+    if has_final:                                             # сверху — весь готовый ролик (видео + звук)
+        subprocess.run(['ffmpeg', '-v', 'error', '-y', '-i', final, '-c:v', 'libx264', '-preset', 'veryfast',
+                        '-crf', '23', '-c:a', 'aac', '-b:a', '160k', os.path.join(root, '0_gotovyj_rolik.mp4')], check=False)
+        tracks.append(('V6 Готовый ролик', 'av', [{'start': 0, 'dur': total, 'rel': '0_gotovyj_rolik.mp4'}]))
+    # дорожки звука по отдельности выключены, пока сверху играет готовый ролик (иначе звук задвоится)
+    tracks += [(f'A{k + 1} {nm}', 'audio_off' if has_final else 'audio', it) for k, (nm, it) in enumerate(A)]
     write_mlt(os.path.join(root, 'proekt_shotcut.mlt'), tracks, total)
     try:
         write_otio(root, tracks, total)
@@ -2544,8 +2569,10 @@ def make_project(scenes, words, total, meta):
             'CapCut проекты из других программ не открывает: там перетащи файлы вручную (сцены из 1_scenes по порядку,',
             '  звук из 2_audio с 0:00, титры — Текст → Импорт субтитров → titry.srt).',
             '',
-            'Дорожки: V1 сцены · V2 мемы · V3 кот · V4 цифры · V5 титры (каждое слово — картинка; текст титров — titry.srt)',
-            '         A1 голос · A2 музыка · A3 звуки (громкость уже сведена).',
+            'Сверху лежит ГОТОВЫЙ РОЛИК целиком (V6, со звуком) — можно сразу резать и добавлять своё поверх.',
+            'Под ним — тот же ролик по слоям: V1 сцены · V2 мемы · V3 кот · V4 цифры · V5 титры (каждое слово — картинка),',
+            '  A1 голос · A2 музыка · A3 звуки. Звук слоёв выключен, чтобы не задваивался.',
+            'Хочешь править по слоям: выключи дорожку V6 (глаз/динамик) и включи звук A1–A3.',
             'Любую сцену можно заменить: оригиналы картинок и видео — в 4_originals.',
             '', f"Название: {meta['title']}", f"Описание: {meta['description']}", f"Теги: {', '.join(meta['tags'])}",
             '', *lines]))
@@ -2626,7 +2653,7 @@ def main():
                   f, ensure_ascii=False, indent=1, default=str)
     log('готово:', out_path, os.path.getsize(out_path) // 1024, 'КБ')
     try:
-        project = make_project(scenes, words, total, meta)
+        project = make_project(scenes, words, total, meta, out_path)
     except Exception as e:
         log('project fail', e)
         project = None
