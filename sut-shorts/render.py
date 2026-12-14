@@ -678,9 +678,44 @@ def gemini_sources(topic):
     return []
 
 
+MEME_EXT = ('.mp4', '.mov', '.webm', '.gif', '.png', '.jpg', '.jpeg', '.webp', '.mp3', '.wav', '.ogg')
+
+
+def meme_library():
+    """assets/memes/: файлы вида <тег>_<что угодно>.<mp4|gif|png|jpg|mp3>. Тег — слово до первого «_» или цифры.
+    Картинка/видео + одноимённый mp3 = мем со звуком; только mp3 = звуковой мем."""
+    d = os.path.join(ASSETS, 'memes')
+    lib = {}
+    if not os.path.isdir(d):
+        return lib
+    files = sorted(os.listdir(d))
+    stems = {}
+    for f in files:
+        st, ext = os.path.splitext(f)
+        if ext.lower() in MEME_EXT:
+            stems.setdefault(st, []).append(f)
+    for st, fs in stems.items():
+        tag = re.split(r'[_\d\s-]', st.lower(), 1)[0]
+        if not tag:
+            continue
+        vis = next((f for f in fs if os.path.splitext(f)[1].lower() not in ('.mp3', '.wav', '.ogg')), None)
+        snd = next((f for f in fs if os.path.splitext(f)[1].lower() in ('.mp3', '.wav', '.ogg')), None)
+        lib.setdefault(tag, []).append({'vis': os.path.join(d, vis) if vis else None,
+                                        'snd': os.path.join(d, snd) if snd else None, 'name': st})
+    return lib
+
+
+MEMES = {}
+
+
 def ai_plan(script, scenes, p):
     scene_list = '\n'.join(f'{i + 1}. {s["text"]}' for i, s in enumerate(scenes))
     is_idea = str(p.get('link', '')).startswith('idea:')
+    MEMES.update(meme_library())
+    meme_rule = (f'''  meme — мемная вставка на ~1 секунду в 1–2 самых смешных или неожиданных моментах (провал, абсурд, вау-факт).
+    Только из этого списка: {", ".join(sorted(MEMES))}. В остальных сценах пустая строка.
+    НИКОГДА не ставь мемы, если новость про смерть, войну, катастрофу, болезнь или трагедию.
+''' if MEMES else '')
     prompt = f"""Ты монтажёр-редактор YouTube Shorts канала «Суть без Воды» ({'объяснения тем' if is_idea else 'короткие новости'}: мир, наука, технологии, игры).
 {'Тема' if is_idea else 'Новость'}: {p.get('title', '')}
 Сценарий:
@@ -692,7 +727,7 @@ def ai_plan(script, scenes, p):
 Твоя задача — как у топовых Shorts: каждый кадр ТОЧНО иллюстрирует свою фразу, а не тему в целом.
 Верни JSON строго такого вида:
 {{"title": "...", "description": "...", "tags": ["..."], "mood": "...",
-  "scenes": [{{"visual": "...", "query": "...", "type": "...", "callout": "", "react": "", "emotion": "", "highlight": []}}]}}
+  "scenes": [{{"visual": "...", "query": "...", "type": "...", "callout": "", "react": "", "emotion": "", "highlight": [], "meme": ""}}]}}
 Правила:
 - title: цепляющее название на русском, до 70 символов, без лжи и капса, в конце " #shorts".
 - description: 2–3 предложения на русском — суть и почему это важно. Без ссылок и хэштегов.
@@ -714,7 +749,7 @@ def ai_plan(script, scenes, p):
   react — реакция кота в углу кадра в 2–3 сценах (удивительный факт, поворот, плохая новость), иначе пусто:
     wow (удивление) | shock (ужас) | think (вопрос, «хм») | serious (строго) | sad_ok (грустно) | hello (обращение к зрителю).
   emotion — то же самое значение, но для сцены целиком (используем, если сцена — кадр с котом).
-  highlight — 1–2 главных слова из ТЕКСТА этой сцены (точно как написаны), которые выделим жёлтым в субтитрах; можно пустой список.
+{meme_rule}  highlight — 1–2 главных слова из ТЕКСТА этой сцены (точно как написаны), которые выделим жёлтым в субтитрах; можно пустой список.
 """
     return gemini(prompt)
 
@@ -734,6 +769,10 @@ def pick_overlays(scenes, plan):
             s['react'] = r
             reacts += 1
         s['highlight'] = [str(w).lower().strip(' .,!?«»"') for w in (pl.get('highlight') or []) if str(w).strip()][:2]
+        mt = str(pl.get('meme') or '').strip().lower()
+        if mt in MEMES and not s['host'] and i > 0 and sum(1 for x in scenes if x.get('meme')) < int(env('MEME_MAX', '2')):
+            s['meme'] = random.choice(MEMES[mt])
+            s['callout'] = s['react'] = ''                    # мем — главное событие сцены
     # без ИИ: цифры из текста как callout (не чаще чем через сцену)
     if not any(s.get('callout') for s in scenes):
         last = -3
@@ -1804,6 +1843,8 @@ def build_audio(voice_path, total, scenes):
     n = int((total + 0.2) * SR)
     mix = np.zeros(n, np.float32)
     mix[:min(len(voice), n)] += voice[:n]
+    music = np.zeros(n, np.float32)
+    fx = np.zeros(n, np.float32)
     # музыка: громче, чем раньше, и не «проваливается» под голосом
     bg_mode = env('BG', 'auto')
     if bg_mode != 'none':
@@ -1812,7 +1853,7 @@ def build_audio(voice_path, total, scenes):
             bed = make_bed(n / SR)
         if bed is not None:
             bed = np.pad(bed, (0, max(0, n - len(bed))))[:n]
-            mix += bed * duck(voice, n) * float(env('BG_LEVEL', '0.42'))
+            music += bed * duck(voice, n) * float(env('BG_LEVEL', '0.42'))
     lvl = float(env('SFX_LEVEL', '1.0'))
     if lvl <= 0:
         return vwav
@@ -1821,7 +1862,7 @@ def build_audio(voice_path, total, scenes):
         i = int(max(at, 0) * SR)
         j = min(i + len(sound), n)
         if j > i:
-            mix[i:j] += sound[:j - i] * gain * lvl
+            fx[i:j] += sound[:j - i] * gain * lvl
 
     def load_wav(path, start=0.0):
         try:
@@ -1861,8 +1902,6 @@ def build_audio(voice_path, total, scenes):
                     add(x, st - pk, 0.22)
                 put('impact', st, 0.40)
                 twist_done = True
-            elif s.get('emotion') and s['emotion'] != 'desk':
-                put('cartoon', st, 0.30) or put('pop', st, 0.30)
             else:
                 put('whoosh', st, float(env('WHOOSH_LEVEL', '0.22')), peak_at=True)   # «вжух» на каждой склейке
         vt = s.get('vis_type')
@@ -1874,23 +1913,31 @@ def build_audio(voice_path, total, scenes):
             put('pop', st + 0.12, 0.35)
             if re.search(r'\d', s['callout']):
                 put('ding', st + 0.14, 0.18)
-        if s.get('react'):
-            put('cartoon', st + 0.02, 0.28) or put('pop', st + 0.02, 0.25)
+        if s.get('meme') and s.get('meme_snd') is not None:      # звук мема
+            add(s['meme_snd'], st, float(env('MEME_LEVEL', '0.55')))
     snd = load_wav(tout.sound) if tout else None
     if snd is not None:
         add(snd, total - tout.dur, float(env('TR_VOLUME', '0.6')))
     else:
         put('whoosh', total - OUTRO_T, 0.35, peak_at=True)
+    voice_only = mix.copy()
+    mix += music + fx
     peak = np.abs(mix).max()
-    if peak > 0.98:
-        mix *= 0.98 / peak
-    out = os.path.join(WORK, 'mix.wav')
-    with wave.open(out, 'wb') as w:
-        w.setnchannels(1)
-        w.setsampwidth(2)
-        w.setframerate(SR)
-        w.writeframes((mix * 32767).astype(np.int16).tobytes())
-    return out
+    k = 0.98 / peak if peak > 0.98 else 1.0
+
+    def save(arr, name):
+        path = os.path.join(WORK, name)
+        with wave.open(path, 'wb') as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(SR)
+            w.writeframes((np.clip(arr * k, -1, 1) * 32767).astype(np.int16).tobytes())
+        return path
+    # отдельные дорожки — для своего монтажа (в том же соотношении громкости, что в ролике)
+    save(voice_only, 'stem_voice.wav')
+    save(music, 'stem_music.wav')
+    save(fx, 'stem_sfx.wav')
+    return save(mix, 'mix.wav')
 
 
 # ---------------------------------------------------------------- субтитры
@@ -2025,6 +2072,59 @@ class ReactionOverlay:
         overlay_rgba(top, self.img, 24, y)
 
 
+class MemeOverlay:
+    """Мем закрывает верхнюю картинку на ~1 с в начале сцены (видео/гиф/картинка), потом сцена идёт дальше."""
+
+    def __init__(self, m, scene_dur):
+        self.frames = []
+        self.dur = 0.0
+        vis = m.get('vis')
+        if vis and os.path.splitext(vis)[1].lower() in ('.png', '.jpg', '.jpeg', '.webp'):
+            img = cv2.imread(vis)
+            if img is not None:
+                self.frames = [cover(img, W, TOP_H)]
+                self.dur = min(1.0, scene_dur)
+        elif vis:
+            tmp = norm_video(vis, os.path.join(WORK, 'meme_' + re.sub(r'\W', '', m['name'])[:20] + '.mp4'),
+                             0, float(env('MEME_SEC', '1.4')))
+            cap = cv2.VideoCapture(tmp) if tmp else None
+            fps = (cap.get(cv2.CAP_PROP_FPS) or FPS) if cap else FPS
+            while cap is not None:
+                ok, fr = cap.read()
+                if not ok:
+                    break
+                self.frames.append(cover(fr, W, TOP_H))
+            if cap is not None:
+                cap.release()
+            self.fps = fps
+            self.dur = min(len(self.frames) / max(fps, 1), scene_dur)
+        self.still = len(self.frames) == 1
+
+    def frame(self, t_local):
+        if not self.frames or t_local >= self.dur:
+            return None
+        if self.still:
+            s = 1.0 + 0.08 * t_local / max(self.dur, 0.1)
+            M = cv2.getRotationMatrix2D((W / 2, TOP_H / 2), 0, s)
+            return cv2.warpAffine(self.frames[0], M, (W, TOP_H), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
+        return self.frames[min(int(t_local * self.fps), len(self.frames) - 1)]
+
+
+def meme_sound(m, dur):
+    """Звук мема: отдельный mp3 или дорожка из самого видео (обрезаем по длине мема)."""
+    src = m.get('snd') or m.get('vis')
+    if not src or os.path.splitext(src)[1].lower() in ('.png', '.jpg', '.jpeg', '.webp', '.gif'):
+        return None
+    raw = os.path.join(WORK, 'meme_snd.f32')
+    lim = 3.0 if m.get('snd') else dur
+    r = subprocess.run(['ffmpeg', '-v', 'error', '-y', '-i', src, '-vn', '-t', f'{lim:.2f}', '-ac', '1', '-ar', str(SR),
+                        '-af', f'afade=t=out:st={max(lim - 0.15, 0):.2f}:d=0.15', '-f', 'f32le', raw])
+    if r.returncode != 0 or not os.path.exists(raw):
+        return None
+    x = np.fromfile(raw, np.float32)
+    return x / (np.abs(x).max() + 1e-9) if len(x) > 100 else None
+
+
 def punch_in(img, t_local):
     """Лёгкий «удар» камеры на каждой склейке: 1.07 → 1.0 за 0.18 с."""
     if t_local >= 0.18:
@@ -2047,6 +2147,15 @@ def render(scenes, words, audio, total, out_path):
     frost = Frost()
     ass = os.path.join(WORK, 'subs.ass')
     make_ass(words, ass, total, scenes)
+    for s in scenes:                                          # мемы готовим до звука — нужна их длина
+        if s.get('meme'):
+            try:
+                s['meme_obj'] = MemeOverlay(s['meme'], s['end'] - s['start'])
+                s['meme_snd'] = meme_sound(s['meme'], max(s['meme_obj'].dur, 0.8))
+                log('мем:', s['meme']['name'], f"{s['meme_obj'].dur:.1f} c")
+            except Exception as e:
+                log('meme fail', e)
+                s['meme'] = None
     mix = build_audio(audio, total, scenes)
 
     vf = f"subtitles={ass}:fontsdir={FONTS}"
@@ -2054,6 +2163,10 @@ def render(scenes, words, audio, total, out_path):
            '-i', '-', '-i', mix, '-vf', vf, '-af', 'alimiter=limit=0.95,loudnorm=I=-14:TP=-1.5:LRA=11', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20',
            '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '192k', '-t', f'{total:.3f}', '-movflags', '+faststart', out_path]
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+    clean_path = os.path.join(WORK, 'clean.mp4')                # чистое видео без субтитров и наложений — для своего монтажа
+    clean = subprocess.Popen(['ffmpeg', '-v', 'error', '-y', '-f', 'rawvideo', '-pix_fmt', 'bgr24', '-s', f'{W}x{H}',
+                              '-r', str(FPS), '-i', '-', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '21',
+                              '-pix_fmt', 'yuv420p', clean_path], stdin=subprocess.PIPE)
     frame_no = 0
     zoom_flip = True
     for i, s in enumerate(scenes):
@@ -2096,6 +2209,11 @@ def render(scenes, words, audio, total, out_path):
             if i > 0:
                 top = punch_in(top, tl)
             fr[:TOP_H] = top
+            clean.stdin.write(fr.tobytes())
+            mo = s.get('meme_obj')
+            mf = mo.frame(tl) if mo else None
+            if mf is not None:
+                fr[:TOP_H] = mf
             if react:
                 react.apply(fr, tl)
             if call:
@@ -2114,6 +2232,8 @@ def render(scenes, words, audio, total, out_path):
             proc.stdin.write(fr.tobytes())
         frame_no += n
     proc.stdin.close()
+    clean.stdin.close()
+    clean.wait()
     if proc.wait() != 0:
         raise RuntimeError('ffmpeg не смог собрать видео')
 
@@ -2195,6 +2315,259 @@ def load_payload():
     return p
 
 
+def srt_time(t):
+    ms = int(round(max(t, 0) * 1000))
+    return f'{ms // 3600000:02d}:{ms // 60000 % 60:02d}:{ms // 1000 % 60:02d},{ms % 1000:03d}'
+
+
+def rgba_canvas(img, x, y):
+    """Кладём BGRA-картинку на прозрачный кадр 1080×1920 — в любом редакторе встанет на место без настроек."""
+    can = np.zeros((H, W, 4), np.uint8)
+    h, w = img.shape[:2]
+    if img.shape[2] == 3:
+        img = np.dstack([img, np.full((h, w), 255, np.uint8)])
+    x0, y0, x1, y1 = max(x, 0), max(y, 0), min(x + w, W), min(y + h, H)
+    if x1 > x0 and y1 > y0:
+        can[y0:y1, x0:x1] = img[y0 - y:y1 - y, x0 - x:x1 - x]
+    return can
+
+
+def subtitle_pngs(ass, words, total, folder):
+    """Каждое слово титров — прозрачная PNG во весь кадр (точно как в ролике). Одним проходом ffmpeg."""
+    os.makedirs(folder, exist_ok=True)
+    picks = [int(round((a + 0.12) * FPS)) for a, b, w in words]
+    if not picks:
+        return []
+    sel = '+'.join(f'eq(n\\,{n})' for n in picks)
+    r = subprocess.run(['ffmpeg', '-v', 'error', '-y', '-f', 'lavfi', '-i',
+                        f'color=c=black@0.0:s={W}x{H}:r={FPS}:d={total + 0.5:.2f},format=rgba',
+                        '-vf', f"subtitles={ass}:fontsdir={FONTS}:alpha=1,select='{sel}'",
+                        '-fps_mode', 'passthrough', os.path.join(folder, '%03d.png')], capture_output=True, text=True)
+    if r.returncode != 0:
+        log('titry png fail', r.stderr[-300:])
+        return []
+    out = sorted(f for f in os.listdir(folder) if f.endswith('.png'))
+    return [os.path.join(folder, f) for f in out]
+
+
+def write_mlt(path, tracks, total):
+    """Проект Shotcut (.mlt): открывается двойным щелчком, всё на своих дорожках."""
+    from xml.sax.saxutils import escape as xe
+    fr = lambda t: int(round(t * FPS))
+    tot = fr(total)
+    out = ['<?xml version="1.0" encoding="utf-8"?>',
+           '<mlt LC_NUMERIC="C" version="7.0.0" title="Суть без Воды" producer="main_bin">',
+           f'<profile description="1080x1920 {FPS}fps" width="{W}" height="{H}" progressive="1" sample_aspect_num="1" '
+           f'sample_aspect_den="1" display_aspect_num="9" display_aspect_den="16" frame_rate_num="{FPS}" '
+           f'frame_rate_den="1" colorspace="709"/>',
+           '<playlist id="main_bin"><property name="xml_retain">1</property></playlist>',
+           f'<producer id="black" in="0" out="{tot - 1}"><property name="length">{tot}</property>'
+           '<property name="resource">0</property><property name="mlt_service">color</property>'
+           '<property name="mlt_image_format">rgba</property></producer>',
+           f'<playlist id="background"><entry producer="black" in="0" out="{tot - 1}"/></playlist>']
+    pid = 0
+    pl_ids = []
+    for ti, (name, kind, items) in enumerate(tracks):
+        body = []
+        pos = 0
+        for it in sorted(items, key=lambda x: x['start']):
+            st, n = fr(it['start']), max(fr(it['start'] + it['dur']) - fr(it['start']), 1)
+            if st < pos:
+                st = pos
+            if st > pos:
+                body.append(f'<blank length="{st - pos}"/>')
+            res = xe(it['rel'])
+            pid += 1
+            img = it['rel'].lower().endswith('.png')
+            src_len = n if img else max(fr(it.get('src_dur', it['dur'])), n)
+            out.append(f'<producer id="p{pid}" in="0" out="{src_len - 1}"><property name="length">{src_len}</property>'
+                       f'<property name="resource">{res}</property>'
+                       f'<property name="mlt_service">{"qimage" if img else "avformat-novalidate"}</property>'
+                       f'<property name="shotcut:caption">{xe(os.path.basename(it["rel"]))}</property></producer>')
+            body.append(f'<entry producer="p{pid}" in="0" out="{n - 1}"/>')
+            pos = st + n
+        tag = 'audio' if kind == 'audio' else 'video'
+        out.append(f'<playlist id="pl{ti}"><property name="shotcut:{tag}">1</property>'
+                   f'<property name="shotcut:name">{xe(name)}</property>' + ''.join(body) + '</playlist>')
+        pl_ids.append((f'pl{ti}', kind))
+    trk = ['<track producer="background"/>'] + [
+        f'<track producer="{i}"' + (' hide="video"' if k == 'audio' else ' hide="audio"' if k != 'audio' and k != 'av' else '') + '/>'
+        for i, k in pl_ids]
+    trans = []
+    for n, (i, k) in enumerate(pl_ids, start=1):
+        if k == 'audio':
+            trans.append(f'<transition><property name="a_track">0</property><property name="b_track">{n}</property>'
+                         '<property name="mlt_service">mix</property><property name="always_active">1</property>'
+                         '<property name="sum">1</property></transition>')
+        else:
+            trans.append(f'<transition><property name="a_track">0</property><property name="b_track">{n}</property>'
+                         '<property name="version">0.1</property><property name="mlt_service">frei0r.cairoblend</property>'
+                         '<property name="always_active">1</property><property name="disable">0</property></transition>')
+    out.append(f'<tractor id="tractor0" title="Shotcut" in="0" out="{tot - 1}"><property name="shotcut">1</property>'
+               + ''.join(trk) + ''.join(trans) + '</tractor>')
+    out.append('</mlt>')
+    with open(path, 'w', encoding='utf-8') as f:
+        f.write('\n'.join(out))
+
+
+def write_otio(root, tracks, total):
+    """Тот же монтаж для Premiere Pro / DaVinci Resolve (.xml) и OpenTimelineIO (.otio)."""
+    try:
+        import opentimelineio as otio
+    except ImportError:
+        subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', 'opentimelineio', 'otio-fcp-adapter'], check=False)
+        import opentimelineio as otio
+    rt = lambda t: otio.opentime.RationalTime(round(t * FPS), FPS)
+    tl = otio.schema.Timeline(name='Суть без Воды')
+    tl.global_start_time = rt(0)
+    for name, kind, items in tracks:
+        tr = otio.schema.Track(name=name, kind=otio.schema.TrackKind.Audio if kind == 'audio' else otio.schema.TrackKind.Video)
+        pos = 0.0
+        for it in sorted(items, key=lambda x: x['start']):
+            st = max(it['start'], pos)
+            if st - pos >= 1 / FPS:
+                tr.append(otio.schema.Gap(source_range=otio.opentime.TimeRange(rt(0), rt(st - pos))))
+            dur = it['dur']
+            ref = otio.schema.ExternalReference(target_url=it['rel'],
+                                                available_range=otio.opentime.TimeRange(rt(0), rt(max(it.get('src_dur', dur), dur))))
+            tr.append(otio.schema.Clip(name=os.path.basename(it['rel']), media_reference=ref,
+                                       source_range=otio.opentime.TimeRange(rt(0), rt(dur))))
+            pos = st + round(dur * FPS) / FPS
+        tl.tracks.append(tr)
+    otio.adapters.write_to_file(tl, os.path.join(root, 'proekt.otio'))
+    # для Premiere / DaVinci пути лучше полные — подставляются при распаковке не могут, поэтому оставляем
+    # относительные: редактор попросит показать папку один раз
+    try:
+        xp = os.path.join(root, 'proekt_premiere_davinci.xml')
+        otio.adapters.write_to_file(tl, xp, adapter_name='fcp_xml')
+        x = open(xp, encoding='utf-8').read()                   # размер кадра 1080×1920 (вертикаль), иначе будет 16:9
+        fmt = (f'<format><samplecharacteristics><rate><timebase>{FPS}</timebase><ntsc>FALSE</ntsc></rate>'
+               f'<width>{W}</width><height>{H}</height><pixelaspectratio>square</pixelaspectratio>'
+               '<fielddominance>none</fielddominance></samplecharacteristics></format>')
+        x = x.replace('<format/>', fmt, 1)
+        open(xp, 'w', encoding='utf-8').write(x)
+    except Exception as e:
+        log('fcp xml fail', e)
+
+
+def make_project(scenes, words, total, meta):
+    """📦 Проект для любого редактора: все дорожки уже разложены (видео, мемы, цифры, кот, титры, голос, музыка, звуки).
+    Shotcut — proekt_shotcut.mlt, Premiere / DaVinci — proekt_premiere_davinci.xml. Всё в ishodniki.zip."""
+    progress('upload', 93, 'Собираю проект для монтажа…')
+    root = os.path.join(WORK, 'project')
+    shutil.rmtree(root, ignore_errors=True)
+    for d in ('1_scenes', '2_audio', '3_overlays', '4_originals', '5_titry'):
+        os.makedirs(os.path.join(root, d), exist_ok=True)
+    clean = os.path.join(WORK, 'clean.mp4')
+    V1, V2, V3, V4, V5, A = [], [], [], [], [], []
+    lines = ['Сцены по порядку (начало — конец, текст, что в кадре):', '']
+    for i, s in enumerate(scenes):
+        dur = s['end'] - s['start']
+        name = f"{i + 1:02d}_{s['start']:05.2f}-{s['end']:05.2f}.mp4"
+        subprocess.run(['ffmpeg', '-v', 'error', '-y', '-ss', f"{s['start']:.3f}", '-i', clean,
+                        '-t', f"{dur:.3f}", '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-an',
+                        os.path.join(root, '1_scenes', name)], check=False)
+        V1.append({'start': s['start'], 'dur': dur, 'rel': f'1_scenes/{name}'})
+        v = s.get('visual') or {}
+        extra = [x for x in (f"цифра «{s['callout']}»" if s.get('callout') else '',
+                             f"кот {s['react']}" if s.get('react') else '',
+                             f"мем {(s.get('meme') or {}).get('name')}" if s.get('meme') else '') if x]
+        lines.append(f"{name}  {s['text']}  [{v.get('src') or ('кот' if s['host'] or s.get('emotion') else '—')}]"
+                     + (f"  + {', '.join(extra)}" if extra else ''))
+        if v.get('path') and os.path.exists(v['path']):
+            ext = os.path.splitext(v['path'])[1] or '.jpg'
+            shutil.copy(v['path'], os.path.join(root, '4_originals', f'{i + 1:02d}{ext}'))
+        mo = s.get('meme_obj')
+        if mo is not None and mo.dur > 0:                       # мем — отдельный клип во весь кадр
+            mp = os.path.join(root, '3_overlays', f'{i + 1:02d}_mem.mp4')
+            nfr = max(int(round(mo.dur * FPS)), 1)
+            bgf = mo.frame(0)
+            pr = subprocess.Popen(['ffmpeg', '-v', 'error', '-y', '-f', 'rawvideo', '-pix_fmt', 'bgr24', '-s', f'{W}x{H}',
+                                   '-r', str(FPS), '-i', '-', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20',
+                                   '-pix_fmt', 'yuv420p', mp], stdin=subprocess.PIPE)
+            bottom = cv2.GaussianBlur(cover(bgf, W, H - TOP_H), (0, 0), 25) if bgf is not None else None
+            for k in range(nfr):
+                f = mo.frame(k / FPS)
+                if f is None:
+                    break
+                full = np.zeros((H, W, 3), np.uint8)
+                full[:TOP_H] = f
+                if bottom is not None:
+                    full[TOP_H:] = bottom
+                pr.stdin.write(full.tobytes())
+            pr.stdin.close()
+            pr.wait()
+            V2.append({'start': s['start'], 'dur': nfr / FPS, 'rel': f'3_overlays/{i + 1:02d}_mem.mp4'})
+        if s.get('callout'):
+            im = callout_image(s['callout'])
+            rel = f"3_overlays/{i + 1:02d}_cifra.png"
+            cv2.imwrite(os.path.join(root, rel),
+                        rgba_canvas(im, (W - im.shape[1]) // 2, int(TOP_H * 0.70) - im.shape[0] // 2))
+            V3.append({'start': s['start'] + 0.12, 'dur': max(dur - 0.12, 0.2), 'rel': rel})
+        if s.get('react'):
+            cat = load_cat(s['react'])
+            if cat is not None:
+                th = int(TOP_H * 0.40)
+                cat = cv2.resize(cat, (int(cat.shape[1] * th / cat.shape[0]), th), interpolation=cv2.INTER_AREA)
+                rel = f"3_overlays/{i + 1:02d}_kot_{s['react']}.png"
+                cv2.imwrite(os.path.join(root, rel), rgba_canvas(cat, 24, TOP_H - 70 - th))
+                V4.append({'start': s['start'], 'dur': min(ReactionOverlay.LIFE, dur), 'rel': rel})
+    # титры: каждое слово — PNG
+    pngs = subtitle_pngs(os.path.join(WORK, 'subs.ass'), words, total, os.path.join(root, '5_titry'))
+    for k, (a, b, w) in enumerate(words[:len(pngs)]):
+        nxt = words[k + 1][0] if k + 1 < len(words) else min(b + 0.6, total)
+        V5.append({'start': a, 'dur': max(nxt - a, 0.12), 'rel': '5_titry/' + os.path.basename(pngs[k])})
+    for src, dst, nm in (('stem_voice.wav', 'golos.wav', 'Голос'), ('stem_music.wav', 'muzyka.wav', 'Музыка'),
+                         ('stem_sfx.wav', 'zvuki.wav', 'Звуки')):
+        if os.path.exists(os.path.join(WORK, src)):
+            shutil.copy(os.path.join(WORK, src), os.path.join(root, '2_audio', dst))
+            A.append((nm, [{'start': 0, 'dur': total, 'rel': f'2_audio/{dst}'}]))
+    with open(os.path.join(root, 'titry.srt'), 'w', encoding='utf-8') as f:
+        for k, (a, b, w) in enumerate(words):
+            f.write(f'{k + 1}\n{srt_time(a)} --> {srt_time(max(b, a + 0.08))}\n{w}\n\n')
+    tracks = [('V1 Сцены', 'video', V1), ('V2 Мемы', 'video', V2), ('V3 Кот', 'video', V4),
+              ('V4 Цифры', 'video', V3), ('V5 Титры', 'video', V5)] + [(f'A{k + 1} {nm}', 'audio', it) for k, (nm, it) in enumerate(A)]
+    write_mlt(os.path.join(root, 'proekt_shotcut.mlt'), tracks, total)
+    try:
+        write_otio(root, tracks, total)
+    except Exception as e:
+        log('otio fail', e)
+    with open(os.path.join(root, 'KAK_OTKRYT.txt'), 'w', encoding='utf-8') as f:
+        f.write('\n'.join([
+            'Это готовый проект ролика: всё уже разложено по дорожкам, как в самом ролике.',
+            '',
+            'СНАЧАЛА распакуй архив целиком в отдельную папку (не открывай файлы прямо из zip).',
+            '',
+            'Shotcut (бесплатный, лёгкий): открой proekt_shotcut.mlt.',
+            'DaVinci Resolve: File → Import → Timeline → proekt_premiere_davinci.xml (если спросит файлы — укажи эту папку).',
+            'Premiere Pro: File → Import → proekt_premiere_davinci.xml (если спросит файлы — Locate, укажи эту папку).',
+            'CapCut проекты из других программ не открывает: там перетащи файлы вручную (сцены из 1_scenes по порядку,',
+            '  звук из 2_audio с 0:00, титры — Текст → Импорт субтитров → titry.srt).',
+            '',
+            'Дорожки: V1 сцены · V2 мемы · V3 кот · V4 цифры · V5 титры (каждое слово — картинка; текст титров — titry.srt)',
+            '         A1 голос · A2 музыка · A3 звуки (громкость уже сведена).',
+            'Любую сцену можно заменить: оригиналы картинок и видео — в 4_originals.',
+            '', f"Название: {meta['title']}", f"Описание: {meta['description']}", f"Теги: {', '.join(meta['tags'])}",
+            '', *lines]))
+    zpath = os.path.join(OUT, 'ishodniki.zip')
+    shutil.make_archive(zpath[:-4], 'zip', root)
+    log('проект:', os.path.getsize(zpath) // 1024, 'КБ')
+    return zpath
+
+
+def send_project(zpath):
+    """Шлём архив в Telegram (до 50 МБ). Больше — лежит в GitHub Actions → этот запуск → Artifacts."""
+    if not zpath or not os.path.exists(zpath):
+        return
+    run = f"{env('GITHUB_SERVER_URL', 'https://github.com')}/{env('GITHUB_REPOSITORY')}/actions/runs/{env('GITHUB_RUN_ID')}"
+    if os.path.getsize(zpath) < 49 * 1024 * 1024:
+        r = tg('sendDocument', {'chat_id': env('TG_CHAT_ID'), 'caption': '📦 Проект для монтажа: распакуй и открой proekt_shotcut.mlt (Shotcut) или .xml (Premiere/DaVinci)'},
+               {'document': zpath})
+        if (r or {}).get('ok'):
+            return
+    tg_text(f'📦 Исходники большие для Telegram — скачай здесь: <a href="{run}">GitHub → Artifacts → short</a>')
+
+
 def main():
     shutil.rmtree(WORK, ignore_errors=True)
     os.makedirs(WORK, exist_ok=True)
@@ -2243,9 +2616,16 @@ def main():
     render(scenes, words, audio, total, out_path)
     meta = build_meta(ai, p, scenes)
     with open(os.path.join(OUT, 'meta.json'), 'w', encoding='utf-8') as f:
-        json.dump({'meta': meta, 'scenes': [{k: v for k, v in s.items() if k != 'visual'} | {'visual': (s.get('visual') or {}).get('url')} for s in scenes]},
-                  f, ensure_ascii=False, indent=1)
+        json.dump({'meta': meta, 'scenes': [{k: v for k, v in s.items() if k not in ('visual', 'meme', 'meme_obj', 'meme_snd')}
+                                            | {'visual': (s.get('visual') or {}).get('url'),
+                                               'meme': (s.get('meme') or {}).get('name')} for s in scenes]},
+                  f, ensure_ascii=False, indent=1, default=str)
     log('готово:', out_path, os.path.getsize(out_path) // 1024, 'КБ')
+    try:
+        project = make_project(scenes, words, total, meta)
+    except Exception as e:
+        log('project fail', e)
+        project = None
 
     progress('upload', 95, 'Отправляю в Telegram…')
     if env('TG_TOKEN'):
@@ -2258,6 +2638,7 @@ def main():
         tg_text(f"<b>Название</b> (нажми, чтобы скопировать):\n<code>{esc(meta['title'])}</code>")
         tg_text(f"<b>Описание:</b>\n<code>{esc(meta['description'])}</code>")
         tg_text(f"<b>Теги:</b>\n<code>{esc(', '.join(meta['tags']))}</code>")
+        send_project(project)
     progress('done', 100, 'Готово — видео в Telegram',
              {'title': meta['title'], 'description': meta['description'], 'tags': ', '.join(meta['tags'])},
              {'clips_t': CLIP_UPDATE.get('date', 0)})
