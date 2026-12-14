@@ -2,3 +2,5 @@ edge-tts
 opencv-python-headless>=4.8
 numpy>=1.24
 pillow>=10
+opentimelineio>=0.17
+otio-fcp-adapter
