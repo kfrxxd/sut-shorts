@@ -2556,16 +2556,20 @@ def make_project(scenes, words, total, meta):
 
 
 def send_project(zpath):
-    """Шлём архив в Telegram (до 50 МБ). Больше — лежит в GitHub Actions → этот запуск → Artifacts."""
+    """Архив проекта кладём «на полку» бота: загружаем в Telegram и сразу удаляем сообщение — файл остаётся
+    на серверах Telegram по file_id. Кнопка «Экспорт монтажа» в приложении потом присылает его в чат.
+    Больше 50 МБ — остаётся ссылка на GitHub → Artifacts."""
     if not zpath or not os.path.exists(zpath):
-        return
+        return {}
     run = f"{env('GITHUB_SERVER_URL', 'https://github.com')}/{env('GITHUB_REPOSITORY')}/actions/runs/{env('GITHUB_RUN_ID')}"
     if os.path.getsize(zpath) < 49 * 1024 * 1024:
-        r = tg('sendDocument', {'chat_id': env('TG_CHAT_ID'), 'caption': '📦 Проект для монтажа: распакуй и открой proekt_shotcut.mlt (Shotcut) или .xml (Premiere/DaVinci)'},
-               {'document': zpath})
-        if (r or {}).get('ok'):
-            return
-    tg_text(f'📦 Исходники большие для Telegram — скачай здесь: <a href="{run}">GitHub → Artifacts → short</a>')
+        r = tg('sendDocument', {'chat_id': env('TG_CHAT_ID'), 'disable_notification': 'true',
+                                'caption': 'Проект для монтажа'}, {'document': zpath}) or {}
+        if r.get('ok'):
+            msg = r['result']
+            tg('deleteMessage', {'chat_id': env('TG_CHAT_ID'), 'message_id': msg['message_id']})
+            return {'project_id': (msg.get('document') or {}).get('file_id', '')}
+    return {'project_url': run}
 
 
 def main():
@@ -2638,10 +2642,12 @@ def main():
         tg_text(f"<b>Название</b> (нажми, чтобы скопировать):\n<code>{esc(meta['title'])}</code>")
         tg_text(f"<b>Описание:</b>\n<code>{esc(meta['description'])}</code>")
         tg_text(f"<b>Теги:</b>\n<code>{esc(', '.join(meta['tags']))}</code>")
-        send_project(project)
+        shelf = send_project(project)
+    else:
+        shelf = {}
     progress('done', 100, 'Готово — видео в Telegram',
              {'title': meta['title'], 'description': meta['description'], 'tags': ', '.join(meta['tags'])},
-             {'clips_t': CLIP_UPDATE.get('date', 0)})
+             {'clips_t': CLIP_UPDATE.get('date', 0), **shelf})
 
 
 if __name__ == '__main__':
